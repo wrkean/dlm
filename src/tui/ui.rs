@@ -35,6 +35,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Mode::HookPicker {
             entries, selected, ..
         } => draw_hook_picker(frame, entries, *selected, frame.area()),
+        Mode::NameHook { name, .. } => draw_name_hook(frame, name, frame.area()),
         _ => {}
     }
 }
@@ -164,7 +165,10 @@ fn footer_text(app: &App) -> String {
                 .to_owned()
         }
         Mode::HookPicker { .. } => {
-            "j/k: choose · Enter: use hook · n: new hook · Esc: back".to_owned()
+            "j/k: choose · Enter: use hook · n: new saved hook · Esc: back".to_owned()
+        }
+        Mode::NameHook { name, .. } => {
+            format!("save hook as: {name}_    Enter: save · Esc: cancel")
         }
         Mode::ConfirmDelete => {
             "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
@@ -235,6 +239,15 @@ fn draw_hook_picker(frame: &mut Frame, entries: &[PathBuf], selected: usize, are
         state.select(Some(selected));
     }
     frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn draw_name_hook(frame: &mut Frame, name: &str, area: Rect) {
+    let popup = centered(area, 60, 5);
+    frame.render_widget(Clear, popup);
+    let paragraph = Paragraph::new(format!("{name}_"))
+        .block(Block::default().borders(Borders::ALL).title("Save hook as"))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {

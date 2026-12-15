@@ -172,6 +172,11 @@ impl RuntimePaths {
             .unwrap_or_else(|| Path::new("."))
             .join("hooks")
     }
+
+    /// Directory holding hooks explicitly saved for reuse.
+    pub fn saved_hooks_dir(&self) -> PathBuf {
+        self.hooks_dir().join("saved")
+    }
 }
 
 /// The default download directory (`~/Downloads`).
