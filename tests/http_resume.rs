@@ -1,11 +1,13 @@
 //! Integration tests against a local axum server (never the public network).
 
+use std::sync::{Arc, Mutex};
+
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 
-use dlm::core::http::{self, HttpError};
+use dlm::core::http::{self, HttpError, Probe, Progress, ProgressFn, download, plan_segments};
 
 const DATA: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -116,6 +118,88 @@ async fn probe_follows_redirects() {
         .expect("probe");
     assert!(probe.url.ends_with("/file"));
     assert_eq!(probe.total_bytes, Some(DATA.len() as u64));
+}
+
+#[tokio::test]
+async fn downloads_a_file_in_parallel_segments() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+    let probe = http::probe(&client, &format!("{base}/file"))
+        .await
+        .expect("probe");
+    let segments = probe.plan(4);
+    assert_eq!(segments.len(), 4);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let part = dir.path().join("file.part");
+    let final_path = dir.path().join("file.bin");
+
+    let totals = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&totals);
+    let on_progress: ProgressFn = Arc::new(move |progress: Progress| {
+        sink.lock().expect("lock").push(progress.total_done);
+    });
+
+    download(&client, &probe, &segments, &part, &final_path, on_progress)
+        .await
+        .expect("download");
+
+    assert_eq!(std::fs::read(&final_path).expect("read"), DATA);
+    assert!(!part.exists(), "part file must be renamed away");
+
+    let mut totals = totals.lock().expect("lock").clone();
+    totals.sort_unstable();
+    assert_eq!(totals.last().copied(), Some(DATA.len() as u64));
+    assert!(
+        totals.windows(2).all(|pair| pair[0] < pair[1]),
+        "progress must strictly advance: {totals:?}"
+    );
+}
+
+#[tokio::test]
+async fn downloads_single_stream_without_range_support() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+    let probe = http::probe(&client, &format!("{base}/no-range"))
+        .await
+        .expect("probe");
+    let segments = probe.plan(8);
+    assert_eq!(segments.len(), 1);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let part = dir.path().join("file.part");
+    let final_path = dir.path().join("file.bin");
+    let on_progress: ProgressFn = Arc::new(|_| {});
+
+    download(&client, &probe, &segments, &part, &final_path, on_progress)
+        .await
+        .expect("download");
+
+    assert_eq!(std::fs::read(&final_path).expect("read"), DATA);
+}
+
+#[tokio::test]
+async fn rejects_a_server_that_ignores_ranges_for_segments() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+    let probe = Probe {
+        url: format!("{base}/no-range"),
+        total_bytes: Some(DATA.len() as u64),
+        accepts_ranges: true,
+        etag: None,
+        last_modified: None,
+    };
+    let segments = plan_segments(DATA.len() as u64, 4);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let part = dir.path().join("file.part");
+    let final_path = dir.path().join("file.bin");
+    let on_progress: ProgressFn = Arc::new(|_| {});
+
+    let error = download(&client, &probe, &segments, &part, &final_path, on_progress)
+        .await
+        .expect_err("must reject ignored ranges");
+    assert!(matches!(error, HttpError::RangeNotHonored { .. }));
 }
 
 #[tokio::test]

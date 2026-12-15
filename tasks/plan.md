@@ -47,7 +47,7 @@ vertically: each phase leaves a usable, tested tool.
 ### Phase 2: HTTP engine
 
 - [x] Task 4: Range probe, segment planning, single-stream fallback
-- [ ] Task 5: Parallel segmented download writing into `.part` files
+- [x] Task 5: Parallel segmented download writing into `.part` files
 - [ ] Task 6: Resume reconciliation across kill/restart
 - [ ] Task 7: Scheduler: concurrency limit, pause/resume, error states
 

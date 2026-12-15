@@ -1,7 +1,13 @@
 //! HTTP probing and segment planning.
 
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use reqwest::StatusCode;
 use reqwest::header::{self, HeaderMap};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 use crate::core::types::Segment;
 
@@ -38,13 +44,27 @@ impl Probe {
     }
 }
 
-/// Errors produced while probing.
+/// Errors produced while probing or downloading.
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
     #[error("HTTP request failed: {0}")]
     Request(#[from] reqwest::Error),
     #[error("server returned HTTP {status} for {url}")]
     Status { status: StatusCode, url: String },
+    #[error("server returned HTTP {status} for range {start}-{end}")]
+    RangeNotHonored {
+        status: StatusCode,
+        start: u64,
+        end: u64,
+    },
+    #[error("server did not report a content length")]
+    UnknownLength,
+    #[error("transfer ended early: expected {expected} bytes, received {received}")]
+    ShortResponse { expected: u64, received: u64 },
+    #[error("failed to read or write download data: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("download task failed: {0}")]
+    Task(String),
 }
 
 /// Probe `url`: size, range support, validators, and the final URL.
@@ -144,6 +164,165 @@ pub fn plan_segments(total: u64, connections: u8) -> Vec<Segment> {
         });
     }
     segments
+}
+
+/// One progress update, emitted after each received chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub segment: u64,
+    pub segment_done: u64,
+    pub total_done: u64,
+}
+
+/// Sink for [`Progress`] updates; must be cheap and non-blocking.
+pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
+
+/// Download `segments` of `probe.url` into `part_path`, then publish the
+/// completed file at `final_path`.
+///
+/// Existing bytes in `part_path` are kept, so a caller can resume from a
+/// previous run by passing segments whose `done_bytes` reflect what is on
+/// disk. Each segment is fetched by its own task with a ranged request.
+pub async fn download(
+    client: &reqwest::Client,
+    probe: &Probe,
+    segments: &[Segment],
+    part_path: &Path,
+    final_path: &Path,
+    on_progress: ProgressFn,
+) -> Result<(), HttpError> {
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let total = probe.total_bytes.ok_or(HttpError::UnknownLength)?;
+
+    if total == 0 {
+        tokio::fs::write(part_path, []).await?;
+        tokio::fs::rename(part_path, final_path).await?;
+        return Ok(());
+    }
+    if segments.is_empty() {
+        return Err(HttpError::UnknownLength);
+    }
+
+    // Preallocate so concurrent writers never extend past the file end.
+    // Existing content survives (no truncate), which is what resume needs.
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(part_path)
+        .await?;
+    file.set_len(total).await?;
+    drop(file);
+
+    let done = Arc::new(AtomicU64::new(0));
+    let mut tasks = JoinSet::new();
+    for segment in segments {
+        let client = client.clone();
+        let url = probe.url.clone();
+        let segment = *segment;
+        let part_path = part_path.to_path_buf();
+        let done = Arc::clone(&done);
+        let on_progress = Arc::clone(&on_progress);
+        tasks.spawn(async move {
+            download_segment(
+                &client,
+                &url,
+                total,
+                segment,
+                &part_path,
+                &done,
+                &on_progress,
+            )
+            .await
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tasks.abort_all();
+                return Err(error);
+            }
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => return Err(HttpError::Task(error.to_string())),
+        }
+    }
+
+    // Flush to disk before publishing the file.
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .await?
+        .sync_all()
+        .await?;
+    tokio::fs::rename(part_path, final_path).await?;
+    Ok(())
+}
+
+async fn download_segment(
+    client: &reqwest::Client,
+    url: &str,
+    total: u64,
+    segment: Segment,
+    part_path: &Path,
+    done: &AtomicU64,
+    on_progress: &ProgressFn,
+) -> Result<(), HttpError> {
+    let already = segment.done_bytes.min(segment.byte_len());
+    let begin = segment.start + already;
+    if begin > segment.end {
+        return Ok(());
+    }
+
+    let response = client
+        .get(url)
+        .header(header::RANGE, format!("bytes={begin}-{}", segment.end))
+        .send()
+        .await?;
+    let status = response.status();
+    // A 200 is only safe when this segment is the whole file from offset 0.
+    let acceptable = status == StatusCode::PARTIAL_CONTENT
+        || (status == StatusCode::OK && begin == 0 && segment.end + 1 == total);
+    if !acceptable {
+        return Err(HttpError::RangeNotHonored {
+            status,
+            start: begin,
+            end: segment.end,
+        });
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .await?;
+    file.seek(std::io::SeekFrom::Start(begin)).await?;
+
+    let mut written = already;
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await? {
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+        let total_done = done.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+        on_progress(Progress {
+            segment: segment.idx,
+            segment_done: written,
+            total_done,
+        });
+    }
+    file.flush().await?;
+
+    let expected = segment.byte_len();
+    if written != expected {
+        return Err(HttpError::ShortResponse {
+            expected,
+            received: written,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
