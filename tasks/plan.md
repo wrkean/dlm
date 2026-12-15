@@ -59,7 +59,7 @@ vertically: each phase leaves a usable, tested tool.
 
 ### Phase 3: TUI
 
-- [ ] Task 8: TUI app state and queue list view with live progress
+- [x] Task 8: TUI app state and queue list view with live progress
 - [ ] Task 9: TUI actions and the full keyboard map: add, pause/resume, reorder, delete, filter, help
 
 ### Checkpoint: TUI

@@ -4,6 +4,7 @@ use dlm::cli::{self, Cli, Command};
 use dlm::config::{Config, RuntimePaths};
 use dlm::daemon;
 use dlm::ipc::{self, Request, Response};
+use std::io::IsTerminal;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -13,8 +14,13 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         None => {
-            Cli::command().print_help()?;
-            println!();
+            if std::io::stdout().is_terminal() {
+                daemon::ensure_running(&paths, cli.config.as_deref()).await?;
+                dlm::tui::run(paths).await?;
+            } else {
+                Cli::command().print_help()?;
+                println!();
+            }
         }
         Some(Command::Move(args)) => {
             daemon::ensure_running(&paths, cli.config.as_deref()).await?;
