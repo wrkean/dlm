@@ -1,6 +1,7 @@
 //! Dispatch of queued downloads with concurrency limits and pause/resume.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{Notify, watch};
@@ -253,10 +254,20 @@ impl DownloadJob {
 
         let store = Arc::clone(&self.store);
         let id = download.id;
+        let persisted = Arc::new(AtomicU64::new(done));
         let on_progress: ProgressFn = Arc::new(move |update| {
+            let last = persisted.load(Ordering::Relaxed);
+            if !should_flush(last, update.total_done) {
+                return;
+            }
             if let Ok(store) = store.lock() {
-                let _ = store.set_progress(id, update.total_done, None);
-                let _ = store.set_segment_progress(id, update.segment, update.segment_done);
+                let _ = store.record_progress(
+                    id,
+                    update.segment,
+                    update.segment_done,
+                    update.total_done,
+                );
+                persisted.store(update.total_done, Ordering::Relaxed);
             }
         });
 
@@ -274,5 +285,28 @@ impl DownloadJob {
 
     fn lock_store(&self) -> Result<MutexGuard<'_, Store>, TransferError> {
         self.store.lock().map_err(|_| TransferError::LockPoisoned)
+    }
+}
+
+/// Persist progress at most every this many bytes, not on every network chunk.
+const PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
+
+fn should_flush(last_persisted: u64, current: u64) -> bool {
+    current.saturating_sub(last_persisted) >= PROGRESS_FLUSH_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_flushed_at_byte_thresholds() {
+        assert!(!should_flush(0, PROGRESS_FLUSH_BYTES - 1));
+        assert!(should_flush(0, PROGRESS_FLUSH_BYTES));
+        assert!(should_flush(PROGRESS_FLUSH_BYTES, PROGRESS_FLUSH_BYTES * 2));
+        assert!(!should_flush(
+            PROGRESS_FLUSH_BYTES * 2,
+            PROGRESS_FLUSH_BYTES * 2 + 10
+        ));
     }
 }

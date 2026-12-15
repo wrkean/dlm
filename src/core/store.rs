@@ -87,6 +87,8 @@ impl Store {
         self.conn
             .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        // WAL + NORMAL: durable against app crashes, no fsync per commit.
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
         self.conn.execute_batch(SCHEMA)?;
         self.conn.pragma_update(None, "user_version", 1)?;
@@ -269,6 +271,29 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Persist transfer progress for a download and one of its segments in a
+    /// single transaction.
+    pub fn record_progress(
+        &self,
+        id: i64,
+        idx: u64,
+        segment_done: u64,
+        total_done: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE downloads SET done_bytes = ?2, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+            params![id, total_done as i64],
+        )?;
+        tx.execute(
+            "UPDATE http_segments SET done_bytes = ?3 WHERE download_id = ?1 AND idx = ?2",
+            params![id, idx as i64, segment_done as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Record resume progress for one segment.
@@ -475,6 +500,28 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0], segments[0]);
         assert_eq!(stored[1].done_bytes, 42);
+    }
+
+    #[test]
+    fn record_progress_updates_download_and_segment_together() {
+        let store = Store::open_in_memory().expect("store");
+        let id = store.add(&new_download("file")).expect("add").id;
+        store
+            .replace_segments(
+                id,
+                &[Segment {
+                    idx: 0,
+                    start: 0,
+                    end: 99,
+                    done_bytes: 0,
+                }],
+            )
+            .expect("segments");
+
+        store.record_progress(id, 0, 40, 40).expect("progress");
+
+        assert_eq!(store.get(id).expect("get").done_bytes, 40);
+        assert_eq!(store.list_segments(id).expect("segments")[0].done_bytes, 40);
     }
 
     #[test]
