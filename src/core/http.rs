@@ -22,6 +22,8 @@ pub struct Probe {
     pub accepts_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Filename suggested by `Content-Disposition`, if any.
+    pub filename: Option<String>,
 }
 
 impl Probe {
@@ -118,6 +120,7 @@ impl Probe {
             accepts_ranges,
             etag: header_value(header::ETAG).map(str::to_owned),
             last_modified: header_value(header::LAST_MODIFIED).map(str::to_owned),
+            filename: header_value(header::CONTENT_DISPOSITION).and_then(filename_from_disposition),
         }
     }
 }
@@ -140,6 +143,86 @@ fn total_bytes_from(headers: &HeaderMap) -> Option<u64> {
         .ok()?
         .parse()
         .ok()
+}
+
+/// Extract a filename from a `Content-Disposition` header value.
+fn filename_from_disposition(value: &str) -> Option<String> {
+    let mut fallback = None;
+    for parameter in value.split(';').skip(1) {
+        let parameter = parameter.trim();
+        if let Some(encoded) = parameter.strip_prefix("filename*=") {
+            // RFC 5987: charset'language'percent-encoded
+            let encoded = encoded.rsplit('\'').next().unwrap_or(encoded);
+            return Some(percent_decode(encoded));
+        }
+        if let Some(name) = parameter.strip_prefix("filename=") {
+            fallback = Some(name.trim_matches('"').to_owned());
+        }
+    }
+    fallback
+}
+
+/// Decode `%XX` escapes (lossy for invalid UTF-8).
+pub(crate) fn percent_decode(value: &str) -> String {
+    if !value.contains('%') {
+        return value.to_owned();
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Make a server-provided name safe as a single path component.
+pub fn sanitize_filename(name: &str) -> Option<String> {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let cleaned: String = name
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_owned();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Best-effort display name from a URL, magnet, or torrent path.
+pub fn derive_name(source: &str) -> String {
+    if source.starts_with("magnet:") {
+        return "torrent".to_owned();
+    }
+    let path = source.split(['?', '#']).next().unwrap_or(source);
+    let candidate = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let decoded = percent_decode(candidate);
+    sanitize_filename(&decoded).unwrap_or_else(|| "download".to_owned())
 }
 
 /// Split `total` bytes into at most `connections` contiguous segments.
@@ -392,6 +475,16 @@ pub async fn prepare_resume(
     connections: u8,
 ) -> Result<ResumeState, HttpError> {
     let probe = probe(client, url).await?;
+    resume_from_probe(probe, part_path, stored_segments, connections).await
+}
+
+/// Reconcile a stored download with an already-probed server.
+pub async fn resume_from_probe(
+    probe: Probe,
+    part_path: &Path,
+    stored_segments: &[Segment],
+    connections: u8,
+) -> Result<ResumeState, HttpError> {
     let total = probe.total_bytes.ok_or(HttpError::UnknownLength)?;
 
     let mut restarted = false;
@@ -539,6 +632,7 @@ mod tests {
             accepts_ranges: false,
             etag: None,
             last_modified: None,
+            filename: None,
         };
         let segments = probe.plan(8);
         assert_eq!(segments.len(), 1);
@@ -554,8 +648,54 @@ mod tests {
             accepts_ranges: true,
             etag: None,
             last_modified: None,
+            filename: None,
         };
         assert!(probe.plan(8).is_empty());
+    }
+
+    #[test]
+    fn parses_content_disposition_filenames() {
+        assert_eq!(
+            filename_from_disposition("attachment; filename=\"file.zip\""),
+            Some("file.zip".to_owned())
+        );
+        assert_eq!(
+            filename_from_disposition("attachment; filename=plain.rar"),
+            Some("plain.rar".to_owned())
+        );
+        assert_eq!(filename_from_disposition("inline"), None);
+        assert_eq!(
+            filename_from_disposition("attachment; filename*=UTF-8''na%C3%AFve%20file.bin"),
+            Some("naïve file.bin".to_owned())
+        );
+    }
+
+    #[test]
+    fn sanitizes_server_filenames() {
+        assert_eq!(
+            sanitize_filename("../../etc/passwd"),
+            Some("passwd".to_owned())
+        );
+        assert_eq!(sanitize_filename("a/b\\c.bin"), Some("c.bin".to_owned()));
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("   "), None);
+        assert_eq!(sanitize_filename("name.bin. "), Some("name.bin".to_owned()));
+    }
+
+    #[test]
+    fn derives_names_from_sources() {
+        assert_eq!(derive_name("https://example.com/file.zip"), "file.zip");
+        assert_eq!(
+            derive_name("https://example.com/file.zip?token=1"),
+            "file.zip"
+        );
+        assert_eq!(derive_name("https://example.com/dir/"), "dir");
+        assert_eq!(derive_name("magnet:?xt=urn:btih:abc"), "torrent");
+        assert_eq!(derive_name("file.torrent"), "file.torrent");
+        assert_eq!(
+            derive_name("https://example.com/My%20File.zip"),
+            "My File.zip"
+        );
     }
 
     #[test]
@@ -586,6 +726,7 @@ mod tests {
             accepts_ranges: true,
             etag: etag.map(str::to_owned),
             last_modified: last_modified.map(str::to_owned),
+            filename: None,
         };
         let meta = PartMeta {
             url: "http://example.com/file".to_owned(),

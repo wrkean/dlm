@@ -263,6 +263,7 @@ async fn rejects_a_server_that_ignores_ranges_for_segments() {
         accepts_ranges: true,
         etag: None,
         last_modified: None,
+        filename: None,
     };
     let segments = plan_segments(DATA.len() as u64, 4);
 

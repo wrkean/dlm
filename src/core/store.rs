@@ -172,6 +172,19 @@ impl Store {
         Ok(())
     }
 
+    /// Rename a download (for example, when the server names the file).
+    pub fn set_name(&self, id: i64, name: &str) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE downloads SET name = ?2, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+            params![id, name],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
     /// Delete a download (and its segments), keeping the queue contiguous.
     pub fn remove(&mut self, id: i64) -> Result<bool, StoreError> {
         let tx = self.conn.transaction()?;
@@ -500,6 +513,18 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0], segments[0]);
         assert_eq!(stored[1].done_bytes, 42);
+    }
+
+    #[test]
+    fn renames_a_download() {
+        let store = Store::open_in_memory().expect("store");
+        let id = store.add(&new_download("old.bin")).expect("add").id;
+        store.set_name(id, "new.bin").expect("rename");
+        assert_eq!(store.get(id).expect("get").name, "new.bin");
+        assert!(matches!(
+            store.set_name(99, "x"),
+            Err(StoreError::NotFound(99))
+        ));
     }
 
     #[test]

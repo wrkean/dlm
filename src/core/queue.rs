@@ -228,12 +228,26 @@ impl DownloadJob {
 
     async fn transfer(&self, download: &Download) -> Result<(), TransferError> {
         let stored = self.lock_store()?.list_segments(download.id)?;
-        let final_path = download.dir.join(&download.name);
-        let part_path = download.dir.join(format!("{}.part", download.name));
+        let probe = http::probe(&self.client, &download.source).await?;
 
-        let resume = http::prepare_resume(
-            &self.client,
-            &download.source,
+        // Adopt the server's filename when ours was auto-derived from an
+        // opaque URL. Explicit names (and in-flight resumes) are kept.
+        let mut name = download.name.clone();
+        let existing_part = download.dir.join(format!("{name}.part"));
+        if name == http::derive_name(&download.source)
+            && !existing_part.exists()
+            && let Some(remote) = probe.filename.as_deref().and_then(http::sanitize_filename)
+            && remote != name
+            && self.lock_store()?.set_name(download.id, &remote).is_ok()
+        {
+            name = remote;
+        }
+
+        let final_path = download.dir.join(&name);
+        let part_path = download.dir.join(format!("{name}.part"));
+
+        let resume = http::resume_from_probe(
+            probe,
             &part_path,
             &stored,
             self.config.connections_per_download,

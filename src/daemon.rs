@@ -249,7 +249,7 @@ fn add(
     dir: Option<PathBuf>,
     name: Option<String>,
 ) -> Response {
-    let name = name.unwrap_or_else(|| derive_name(&source));
+    let name = name.unwrap_or_else(|| crate::core::http::derive_name(&source));
     let dir = dir.unwrap_or_else(|| config.download_dir.clone());
     let kind = if source.starts_with("magnet:") || source.ends_with(".torrent") {
         DownloadKind::Torrent
@@ -323,39 +323,4 @@ async fn write_response(writer: &mut OwnedWriteHalf, response: &Response) -> std
     payload.push('\n');
     writer.write_all(payload.as_bytes()).await?;
     writer.flush().await
-}
-
-/// Best-effort display name from a URL, magnet, or torrent path.
-fn derive_name(source: &str) -> String {
-    if source.starts_with("magnet:") {
-        return "torrent".to_owned();
-    }
-    let path = source.split(['?', '#']).next().unwrap_or(source);
-    let candidate = path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    if candidate.is_empty() {
-        "download".to_owned()
-    } else {
-        candidate.to_owned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derives_names_from_sources() {
-        assert_eq!(derive_name("https://example.com/file.zip"), "file.zip");
-        assert_eq!(
-            derive_name("https://example.com/file.zip?token=1"),
-            "file.zip"
-        );
-        assert_eq!(derive_name("https://example.com/dir/"), "dir");
-        assert_eq!(derive_name("magnet:?xt=urn:btih:abc"), "torrent");
-        assert_eq!(derive_name("file.torrent"), "file.torrent");
-    }
 }

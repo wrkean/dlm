@@ -20,15 +20,30 @@ async fn slow() -> impl IntoResponse {
     DATA.to_vec()
 }
 
+async fn named() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_DISPOSITION,
+            "attachment; filename=\"real-name.bin\"",
+        )],
+        DATA.to_vec(),
+    )
+}
+
 async fn serve() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
-        axum::serve(listener, Router::new().route("/slow", get(slow)))
-            .await
-            .expect("serve");
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/slow", get(slow))
+                .route("/named", get(named)),
+        )
+        .await
+        .expect("serve");
     });
     format!("http://{addr}")
 }
@@ -68,6 +83,22 @@ async fn add(socket: &Path, base: &str, name: &str) -> i64 {
             source: format!("{base}/slow"),
             dir: None,
             name: Some(name.to_owned()),
+        },
+    )
+    .await
+    {
+        Response::Added { download } => download.id,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+async fn add_source(socket: &Path, source: &str) -> i64 {
+    match call(
+        socket,
+        &Request::Add {
+            source: source.to_owned(),
+            dir: None,
+            name: None,
         },
     )
     .await
@@ -222,6 +253,30 @@ async fn removes_a_download_from_the_queue() {
         other => panic!("unexpected response: {other:?}"),
     }
     assert!(list(&paths.socket).await.is_empty());
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
+async fn adopts_the_server_filename_for_auto_named_downloads() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let id = add_source(&paths.socket, &format!("{base}/named")).await;
+    wait_status(&paths.socket, id, Status::Completed).await;
+
+    let download = list(&paths.socket)
+        .await
+        .into_iter()
+        .find(|download| download.id == id)
+        .expect("download exists");
+    assert_eq!(download.name, "real-name.bin");
+    assert_eq!(
+        std::fs::read(dir.path().join("real-name.bin")).expect("read"),
+        DATA
+    );
 
     stop(&paths.socket, handle).await;
 }
