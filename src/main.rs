@@ -16,6 +16,22 @@ async fn main() -> anyhow::Result<()> {
             Cli::command().print_help()?;
             println!();
         }
+        Some(Command::Move(args)) => {
+            daemon::ensure_running(&paths, cli.config.as_deref()).await?;
+            match ipc::call(
+                &paths.socket,
+                &Request::Move {
+                    id: args.id,
+                    direction: args.direction,
+                },
+            )
+            .await?
+            {
+                Response::Ok => println!("moved #{}", args.id),
+                Response::Error { message } => anyhow::bail!(message),
+                other => anyhow::bail!("unexpected response: {other:?}"),
+            }
+        }
         Some(Command::Daemon) => daemon::run(config, paths).await?,
         Some(Command::Add(args)) => {
             daemon::ensure_running(&paths, cli.config.as_deref()).await?;
@@ -54,6 +70,30 @@ async fn main() -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&status)?);
                 }
                 Response::Status { status } => print!("{}", cli::render_status(&status)),
+                Response::Error { message } => anyhow::bail!(message),
+                other => anyhow::bail!("unexpected response: {other:?}"),
+            }
+        }
+        Some(Command::Pause(args)) => {
+            daemon::ensure_running(&paths, cli.config.as_deref()).await?;
+            let target = args.target;
+            match ipc::call(&paths.socket, &Request::Pause { id: target.id() }).await? {
+                Response::Ok => match target {
+                    cli::Target::All => println!("paused all"),
+                    cli::Target::Id(id) => println!("paused #{id}"),
+                },
+                Response::Error { message } => anyhow::bail!(message),
+                other => anyhow::bail!("unexpected response: {other:?}"),
+            }
+        }
+        Some(Command::Resume(args)) => {
+            daemon::ensure_running(&paths, cli.config.as_deref()).await?;
+            let target = args.target;
+            match ipc::call(&paths.socket, &Request::Resume { id: target.id() }).await? {
+                Response::Ok => match target {
+                    cli::Target::All => println!("resumed all"),
+                    cli::Target::Id(id) => println!("resumed #{id}"),
+                },
                 Response::Error { message } => anyhow::bail!(message),
                 other => anyhow::bail!("unexpected response: {other:?}"),
             }

@@ -1,0 +1,219 @@
+//! Scheduler integration: concurrency, manual order, pause/resume, restart.
+
+use std::path::Path;
+use std::time::Duration;
+
+use axum::Router;
+use axum::response::IntoResponse;
+use axum::routing::get;
+
+use dlm::config::{Config, RuntimePaths};
+use dlm::core::types::{Download, Move, Status};
+use dlm::daemon;
+use dlm::ipc::{self, Request, Response};
+
+const DATA: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const BODY_DELAY: Duration = Duration::from_millis(250);
+
+async fn slow() -> impl IntoResponse {
+    tokio::time::sleep(BODY_DELAY).await;
+    DATA.to_vec()
+}
+
+async fn serve() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/slow", get(slow)))
+            .await
+            .expect("serve");
+    });
+    format!("http://{addr}")
+}
+
+fn config(dir: &Path, max_concurrent: usize) -> Config {
+    Config {
+        download_dir: dir.to_path_buf(),
+        max_concurrent,
+        connections_per_download: 1,
+        listen_port: 0,
+        seed: false,
+    }
+}
+
+async fn start_daemon(
+    config: Config,
+    paths: RuntimePaths,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let handle = tokio::spawn(daemon::run(config, paths.clone()));
+    for _ in 0..200 {
+        if ipc::is_running(&paths.socket).await {
+            return handle;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("daemon did not start");
+}
+
+async fn call(socket: &Path, request: &Request) -> Response {
+    ipc::call(socket, request).await.expect("ipc call")
+}
+
+async fn add(socket: &Path, base: &str, name: &str) -> i64 {
+    match call(
+        socket,
+        &Request::Add {
+            source: format!("{base}/slow"),
+            dir: None,
+            name: Some(name.to_owned()),
+        },
+    )
+    .await
+    {
+        Response::Added { download } => download.id,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+async fn list(socket: &Path) -> Vec<Download> {
+    match call(socket, &Request::List).await {
+        Response::List { downloads } => downloads,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+async fn status_of(socket: &Path, id: i64) -> Status {
+    list(socket)
+        .await
+        .into_iter()
+        .find(|download| download.id == id)
+        .expect("download exists")
+        .status
+}
+
+async fn wait_status(socket: &Path, id: i64, expected: Status) {
+    for _ in 0..1000 {
+        if status_of(socket, id).await == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("download {id} did not reach {expected:?}");
+}
+
+async fn stop(socket: &Path, handle: tokio::task::JoinHandle<anyhow::Result<()>>) {
+    match call(socket, &Request::Shutdown).await {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
+    handle.await.expect("join").expect("daemon exits cleanly");
+}
+
+#[tokio::test]
+async fn respects_concurrency_and_manual_order() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let a = add(&paths.socket, &base, "a.bin").await;
+    let b = add(&paths.socket, &base, "b.bin").await;
+    let c = add(&paths.socket, &base, "c.bin").await;
+    match call(
+        &paths.socket,
+        &Request::Move {
+            id: c,
+            direction: Move::Top,
+        },
+    )
+    .await
+    {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let mut completion = Vec::new();
+    let mut max_active = 0;
+    for _ in 0..2000 {
+        let downloads = list(&paths.socket).await;
+        max_active = max_active.max(
+            downloads
+                .iter()
+                .filter(|download| download.status == Status::Downloading)
+                .count(),
+        );
+        for download in downloads {
+            if download.status == Status::Completed && !completion.contains(&download.id) {
+                completion.push(download.id);
+            }
+        }
+        if completion.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // `a` was already running when the reorder happened; the reorder decides
+    // which queued download goes next.
+    assert_eq!(completion, vec![a, c, b], "queue order must drive dispatch");
+    assert_eq!(max_active, 1, "max_concurrent must be respected");
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        assert_eq!(std::fs::read(dir.path().join(name)).expect("read"), DATA);
+    }
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
+async fn pauses_and_resumes_a_download() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let id = add(&paths.socket, &base, "p.bin").await;
+    wait_status(&paths.socket, id, Status::Downloading).await;
+
+    match call(&paths.socket, &Request::Pause { id: Some(id) }).await {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
+    wait_status(&paths.socket, id, Status::Paused).await;
+
+    tokio::time::sleep(BODY_DELAY * 2).await;
+    assert_eq!(
+        status_of(&paths.socket, id).await,
+        Status::Paused,
+        "a paused download must not finish in the background"
+    );
+
+    match call(&paths.socket, &Request::Resume { id: Some(id) }).await {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
+    wait_status(&paths.socket, id, Status::Completed).await;
+    assert_eq!(std::fs::read(dir.path().join("p.bin")).expect("read"), DATA);
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
+async fn resumes_the_queue_after_a_daemon_restart() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let config = config(dir.path(), 1);
+
+    let handle = start_daemon(config.clone(), paths.clone()).await;
+    let id = add(&paths.socket, &base, "r.bin").await;
+    wait_status(&paths.socket, id, Status::Downloading).await;
+    stop(&paths.socket, handle).await;
+
+    let handle = start_daemon(config, paths.clone()).await;
+    wait_status(&paths.socket, id, Status::Completed).await;
+    assert_eq!(std::fs::read(dir.path().join("r.bin")).expect("read"), DATA);
+
+    stop(&paths.socket, handle).await;
+}

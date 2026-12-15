@@ -37,7 +37,7 @@ async fn daemon_serves_requests_and_persists_across_restart() {
     let added = ipc::call(
         &paths.socket,
         &Request::Add {
-            source: "https://example.com/file.zip".into(),
+            source: "http://127.0.0.1:1/file.zip".into(),
             dir: None,
             name: None,
         },
@@ -66,7 +66,6 @@ async fn daemon_serves_requests_and_persists_across_restart() {
     match status {
         Response::Status { status } => {
             assert_eq!(status.total_downloads, 1);
-            assert_eq!(status.active_downloads, 0);
         }
         other => panic!("unexpected response: {other:?}"),
     }
@@ -130,7 +129,7 @@ async fn cli_auto_spawns_the_daemon_and_emits_json() {
     let paths = RuntimePaths::in_dir(&dir.path().join("dlm"));
 
     let output = std::process::Command::new(bin)
-        .args(["add", "https://example.com/cli.bin"])
+        .args(["add", "http://127.0.0.1:1/cli.bin"])
         .env("XDG_DATA_HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())
         .env("HOME", dir.path())

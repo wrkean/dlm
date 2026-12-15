@@ -12,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::config::{Config, RuntimePaths};
+use crate::core::queue::Scheduler;
 use crate::core::store::Store;
 use crate::core::types::{DownloadKind, NewDownload, Status};
 use crate::ipc::{self, DaemonStatus, Request, Response};
@@ -47,6 +48,10 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let shutdown = Arc::new(Notify::new());
     let started = Instant::now();
+    let scheduler = Scheduler::new(Arc::clone(&store), Arc::clone(&config));
+    scheduler.requeue_interrupted();
+    scheduler.pump();
+    let wake = scheduler.wake();
 
     loop {
         tokio::select! {
@@ -56,10 +61,12 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
                     stream,
                     Arc::clone(&store),
                     Arc::clone(&config),
+                    scheduler.clone(),
                     Arc::clone(&shutdown),
                     started,
                 ));
             }
+            () = wake.notified() => scheduler.pump(),
             () = shutdown.notified() => break,
             result = tokio::signal::ctrl_c() => {
                 result.context("listen for Ctrl-C")?;
@@ -68,6 +75,7 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
         }
     }
 
+    scheduler.cancel_all().await;
     drop(listener);
     let _ = std::fs::remove_file(&paths.socket);
     drop(lock);
@@ -124,6 +132,7 @@ async fn handle_connection(
     stream: UnixStream,
     store: Arc<Mutex<Store>>,
     config: Arc<Config>,
+    scheduler: Scheduler,
     shutdown: Arc<Notify>,
     started: Instant,
 ) {
@@ -144,10 +153,11 @@ async fn handle_connection(
             }
         };
 
-        let (response, stop) = dispatch(request, &store, &config, started);
+        let (response, stop) = dispatch(request, &store, &config, &scheduler, started);
         if write_response(&mut writer, &response).await.is_err() {
             break;
         }
+        scheduler.notify();
         if stop {
             shutdown.notify_one();
             break;
@@ -159,12 +169,40 @@ fn dispatch(
     request: Request,
     store: &Mutex<Store>,
     config: &Config,
+    scheduler: &Scheduler,
     started: Instant,
 ) -> (Response, bool) {
     match request {
         Request::Add { source, dir, name } => (add(store, config, source, dir, name), false),
         Request::List => (list(store), false),
         Request::Status => (status(store, started), false),
+        Request::Pause { id } => {
+            scheduler.pause(id);
+            (Response::Ok, false)
+        }
+        Request::Resume { id } => {
+            scheduler.resume(id);
+            (Response::Ok, false)
+        }
+        Request::Move { id, direction } => {
+            let Ok(mut store) = store.lock() else {
+                return (
+                    Response::Error {
+                        message: "store lock poisoned".to_owned(),
+                    },
+                    false,
+                );
+            };
+            match store.move_item(id, direction) {
+                Ok(()) => (Response::Ok, false),
+                Err(error) => (
+                    Response::Error {
+                        message: error.to_string(),
+                    },
+                    false,
+                ),
+            }
+        }
         Request::Shutdown => (Response::Ok, true),
     }
 }

@@ -116,12 +116,27 @@ impl Segment {
 }
 
 /// Direction for a manual queue reorder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Move {
     Up,
     Down,
     Top,
     Bottom,
+}
+
+impl std::str::FromStr for Move {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            other => Err(format!("expected up, down, top, or bottom, got {other:?}")),
+        }
+    }
 }
 
 #[cfg(test)]

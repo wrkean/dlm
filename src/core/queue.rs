@@ -1,0 +1,278 @@
+//! Dispatch of queued downloads with concurrency limits and pause/resume.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::sync::{Notify, watch};
+
+use crate::config::Config;
+use crate::core::http::{self, HttpError, ProgressFn};
+use crate::core::store::{Store, StoreError};
+use crate::core::types::{Download, Status};
+
+/// Shared scheduler state. Cloning is cheap; all clones see the same queue.
+#[derive(Clone)]
+pub struct Scheduler {
+    store: Arc<Mutex<Store>>,
+    config: Arc<Config>,
+    client: reqwest::Client,
+    /// Running downloads and their cancellation channels.
+    active: Arc<Mutex<HashMap<i64, watch::Sender<()>>>>,
+    wake: Arc<Notify>,
+}
+
+impl Scheduler {
+    pub fn new(store: Arc<Mutex<Store>>, config: Arc<Config>) -> Self {
+        Self {
+            store,
+            config,
+            client: reqwest::Client::new(),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Wake signal for the daemon loop when queue state may have changed.
+    pub fn wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Ask the daemon loop to pump.
+    pub fn notify(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Number of transfers currently running.
+    pub fn active_count(&self) -> usize {
+        self.active.lock().map(|active| active.len()).unwrap_or(0)
+    }
+
+    /// Downloads left in `downloading` by a previous process become queued.
+    pub fn requeue_interrupted(&self) {
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        let Ok(downloads) = store.list() else {
+            return;
+        };
+        for download in downloads {
+            if download.status == Status::Downloading {
+                let _ = store.set_status(download.id, Status::Queued, None);
+            }
+        }
+    }
+
+    /// Start queued downloads while slots are free.
+    ///
+    /// Call from a single owner (the daemon loop) to keep dispatch ordered.
+    pub fn pump(&self) {
+        loop {
+            if self.active_count() >= self.config.max_concurrent {
+                return;
+            }
+            let Some(download) = self.next_queued() else {
+                return;
+            };
+            self.start(download);
+        }
+    }
+
+    fn next_queued(&self) -> Option<Download> {
+        let store = self.store.lock().ok()?;
+        let downloads = store.list().ok()?;
+        downloads
+            .into_iter()
+            .find(|download| download.status == Status::Queued)
+    }
+
+    fn start(&self, download: Download) {
+        let id = download.id;
+        if let Ok(store) = self.store.lock() {
+            let _ = store.set_status(id, Status::Downloading, None);
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        if let Ok(mut active) = self.active.lock() {
+            active.insert(id, cancel_tx);
+        }
+
+        let job = DownloadJob {
+            store: Arc::clone(&self.store),
+            config: Arc::clone(&self.config),
+            client: self.client.clone(),
+            active: Arc::clone(&self.active),
+            wake: Arc::clone(&self.wake),
+        };
+        tokio::spawn(job.run(download, cancel_rx));
+    }
+
+    /// Pause one download, or every queued/downloading one.
+    pub fn pause(&self, id: Option<i64>) {
+        for id in self.ids_with_status(id, &[Status::Queued, Status::Downloading]) {
+            let sender = self
+                .active
+                .lock()
+                .ok()
+                .and_then(|active| active.get(&id).cloned());
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+            }
+            if let Ok(store) = self.store.lock()
+                && let Ok(download) = store.get(id)
+                && matches!(download.status, Status::Queued | Status::Downloading)
+            {
+                let _ = store.set_status(id, Status::Paused, None);
+            }
+        }
+    }
+
+    /// Resume one download, or every paused/failed one.
+    pub fn resume(&self, id: Option<i64>) {
+        for id in self.ids_with_status(id, &[Status::Paused, Status::Error]) {
+            if let Ok(store) = self.store.lock() {
+                let _ = store.set_status(id, Status::Queued, None);
+            }
+        }
+    }
+
+    /// Cancel all running transfers and wait (briefly) for them to stop.
+    pub async fn cancel_all(&self) {
+        let senders: Vec<watch::Sender<()>> = self
+            .active
+            .lock()
+            .map(|active| active.values().cloned().collect())
+            .unwrap_or_default();
+        for sender in senders {
+            let _ = sender.send(());
+        }
+        for _ in 0..100 {
+            if self.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn ids_with_status(&self, id: Option<i64>, statuses: &[Status]) -> Vec<i64> {
+        if let Some(id) = id {
+            return vec![id];
+        }
+        let Ok(store) = self.store.lock() else {
+            return Vec::new();
+        };
+        let Ok(downloads) = store.list() else {
+            return Vec::new();
+        };
+        downloads
+            .into_iter()
+            .filter(|download| statuses.contains(&download.status))
+            .map(|download| download.id)
+            .collect()
+    }
+}
+
+/// One running transfer, detached from the scheduler.
+struct DownloadJob {
+    store: Arc<Mutex<Store>>,
+    config: Arc<Config>,
+    client: reqwest::Client,
+    active: Arc<Mutex<HashMap<i64, watch::Sender<()>>>>,
+    wake: Arc<Notify>,
+}
+
+/// Errors that end a transfer.
+#[derive(Debug, thiserror::Error)]
+enum TransferError {
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("internal state lock poisoned")]
+    LockPoisoned,
+}
+
+impl DownloadJob {
+    async fn run(self, download: Download, mut cancel: watch::Receiver<()>) {
+        let id = download.id;
+        let result = tokio::select! {
+            result = self.transfer(&download) => Some(result),
+            _ = cancel.changed() => None,
+        };
+
+        if let Some(result) = result
+            && let Ok(store) = self.store.lock()
+        {
+            match result {
+                Ok(()) => {
+                    let total = store
+                        .get(id)
+                        .map(|download| download.total_bytes)
+                        .unwrap_or(None);
+                    let _ = store.set_status(id, Status::Completed, None);
+                    if let Some(total) = total {
+                        let _ = store.set_progress(id, total, Some(total));
+                    }
+                }
+                Err(error) => {
+                    let _ = store.set_status(id, Status::Error, Some(&error.to_string()));
+                }
+            }
+        }
+
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&id);
+        }
+        self.wake.notify_one();
+    }
+
+    async fn transfer(&self, download: &Download) -> Result<(), TransferError> {
+        let stored = self.lock_store()?.list_segments(download.id)?;
+        let final_path = download.dir.join(&download.name);
+        let part_path = download.dir.join(format!("{}.part", download.name));
+
+        let resume = http::prepare_resume(
+            &self.client,
+            &download.source,
+            &part_path,
+            &stored,
+            self.config.connections_per_download,
+        )
+        .await?;
+
+        let total = resume.probe.total_bytes.unwrap_or(0);
+        let done: u64 = resume
+            .segments
+            .iter()
+            .map(|segment| segment.done_bytes)
+            .sum();
+        {
+            let store = self.lock_store()?;
+            store.replace_segments(download.id, &resume.segments)?;
+            store.set_progress(download.id, done, Some(total))?;
+        }
+
+        let store = Arc::clone(&self.store);
+        let id = download.id;
+        let on_progress: ProgressFn = Arc::new(move |update| {
+            if let Ok(store) = store.lock() {
+                let _ = store.set_progress(id, update.total_done, None);
+                let _ = store.set_segment_progress(id, update.segment, update.segment_done);
+            }
+        });
+
+        http::download(
+            &self.client,
+            &resume.probe,
+            &resume.segments,
+            &part_path,
+            &final_path,
+            on_progress,
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn lock_store(&self) -> Result<MutexGuard<'_, Store>, TransferError> {
+        self.store.lock().map_err(|_| TransferError::LockPoisoned)
+    }
+}

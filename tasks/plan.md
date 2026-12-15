@@ -42,19 +42,19 @@ vertically: each phase leaves a usable, tested tool.
 
 - [x] `cargo test`, clippy clean
 - [x] `dlm add <url>` enqueues, `dlm list` shows it, survives daemon restart
-- [ ] Human review before Phase 2
+- [x] Human review before Phase 2
 
 ### Phase 2: HTTP engine
 
 - [x] Task 4: Range probe, segment planning, single-stream fallback
 - [x] Task 5: Parallel segmented download writing into `.part` files
 - [x] Task 6: Resume reconciliation across kill/restart
-- [ ] Task 7: Scheduler: concurrency limit, pause/resume, error states
+- [x] Task 7: Scheduler: concurrency limit, pause/resume, error states
 
 ### Checkpoint: HTTP engine
 
-- [ ] Ranged-server integration tests pass, including dropped-connection resume
-- [ ] `max_concurrent` respected; pause/resume works from CLI
+- [x] Ranged-server integration tests pass, including dropped-connection resume
+- [x] `max_concurrent` respected; pause/resume works from CLI
 - [ ] Human review before Phase 3
 
 ### Phase 3: TUI

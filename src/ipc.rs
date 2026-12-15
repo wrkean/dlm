@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::core::types::Download;
+use crate::core::types::{Download, Move};
 
 /// Requests a client can send to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +19,19 @@ pub enum Request {
     },
     List,
     Status,
+    /// Pause one download, or all when `id` is absent.
+    Pause {
+        id: Option<i64>,
+    },
+    /// Resume one download, or all paused/failed ones.
+    Resume {
+        id: Option<i64>,
+    },
+    /// Reorder a download in the queue.
+    Move {
+        id: i64,
+        direction: Move,
+    },
     /// Stop the daemon (used by tests and tooling).
     Shutdown,
 }

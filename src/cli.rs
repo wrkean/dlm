@@ -27,8 +27,60 @@ pub enum Command {
     List(ListArgs),
     /// Show daemon health
     Status(StatusArgs),
+    /// Pause a download (or all)
+    Pause(TargetArgs),
+    /// Resume a download (or all paused/failed)
+    Resume(TargetArgs),
+    /// Reorder a download in the queue
+    Move(MoveArgs),
     /// Run the daemon in the foreground
     Daemon,
+}
+
+#[derive(Debug, Args)]
+pub struct MoveArgs {
+    /// Download id
+    pub id: i64,
+    /// Direction: up, down, top, or bottom
+    #[arg(value_name = "DIRECTION")]
+    pub direction: crate::core::types::Move,
+}
+
+/// A download id, or `all`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    All,
+    Id(i64),
+}
+
+impl Target {
+    /// Protocol representation: `None` means all.
+    pub fn id(self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::Id(id) => Some(id),
+        }
+    }
+}
+
+impl std::str::FromStr for Target {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "all" {
+            return Ok(Self::All);
+        }
+        value
+            .parse()
+            .map(Self::Id)
+            .map_err(|_| format!("expected a download id or \"all\", got {value:?}"))
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TargetArgs {
+    /// Download id, or "all"
+    pub target: Target,
 }
 
 #[derive(Debug, Args)]
