@@ -124,6 +124,8 @@ src/ipc.rs                    → Unix socket protocol: client + server
 src/daemon.rs                 → background engine host
 src/tui/mod.rs                → ratatui app state and event loop
 src/tui/ui.rs                 → rendering only
+src/tui/keymap.rs             → rebindable key map
+src/tui/theme.rs              → resolved colors
 src/core/mod.rs
 src/core/types.rs             → Download, Status, Segment, DownloadKind
 src/core/store.rs             → SQLite persistence, queue positions
@@ -176,7 +178,7 @@ http_segments(
 Config keys (defaults): `download_dir = "~/Downloads"`,
 `max_concurrent = 3`, `connections_per_download = 8`,
 `listen_port = <random>` (torrent), `seed = false`,
-`editor = <$EDITOR or nano>`.
+`editor = <$EDITOR or nano>`, plus `[theme]` colors and `[keys]` rebinds.
 
 ## Code Style
 

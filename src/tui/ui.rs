@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
+use super::theme::Theme;
 use super::{App, Mode};
 use crate::core::types::{Download, Status};
 
@@ -46,14 +47,18 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let visible = app.visible();
     let items: Vec<ListItem> = visible
         .iter()
-        .map(|download| ListItem::new(row(download, app.speed(download.id))))
+        .map(|download| ListItem::new(row(download, app.speed(download.id), &app.theme)))
         .collect();
     let title = match &app.filter {
         Some(filter) => format!("Downloads ({}) [filter: {filter}]", app.downloads.len()),
         None => format!("Downloads ({})", app.downloads.len()),
     };
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Line::from(title).style(Style::default().fg(app.theme.accent))),
+        )
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
 
@@ -64,7 +69,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn row(download: &Download, speed: Option<f64>) -> Line<'static> {
+fn row(download: &Download, speed: Option<f64>, theme: &Theme) -> Line<'static> {
     let progress = match download.total_bytes {
         Some(total) if total > 0 => {
             format!(
@@ -83,7 +88,7 @@ fn row(download: &Download, speed: Option<f64>) -> Line<'static> {
         ),
         Span::styled(
             format!(" {:<12}", download.status.as_str()),
-            Style::default().fg(status_color(download.status)),
+            Style::default().fg(theme.status(download.status)),
         ),
         Span::raw(format!(" {progress:>8} {speed:>11}  ")),
         Span::raw(download.name.clone()),
@@ -100,18 +105,10 @@ fn status_icon(status: Status) -> &'static str {
     }
 }
 
-fn status_color(status: Status) -> Color {
-    match status {
-        Status::Queued => Color::Gray,
-        Status::Downloading => Color::Cyan,
-        Status::Paused => Color::Yellow,
-        Status::Completed => Color::Green,
-        Status::Error => Color::Red,
-    }
-}
-
 fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title("Details");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from("Details").style(Style::default().fg(app.theme.accent)));
     let Some(download) = app.selected_download() else {
         frame.render_widget(
             Paragraph::new("No downloads. Press 'a' to add one.").block(block),
@@ -135,7 +132,7 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(error) = &download.error {
         lines.push(Line::from(Span::styled(
             format!("error: {error}"),
-            Style::default().fg(Color::Red),
+            Style::default().fg(app.theme.error),
         )));
     }
     if let Some(speed) = app.speed(download.id) {

@@ -56,6 +56,9 @@ selects an alternative configuration file.
 | `?` | help overlay |
 | `q` / `Ctrl-C` | quit the TUI (transfers keep running) |
 
+These are the defaults; every normal-mode binding can be remapped under
+`[keys]` in the config.
+
 The TUI is entirely keyboard driven; mouse input is never required.
 
 ## Configuration
@@ -69,7 +72,21 @@ connections_per_download = 8   # parallel HTTP connections per download
 listen_port = 0                # torrent listen port (0 = random)
 seed = false                   # keep seeding completed torrents
 editor = "code -w"             # hook editor (default: $EDITOR, then nano)
+
+[theme]
+downloading = "cyan"           # color names or #rrggbb
+error = "red"
+
+[keys]
+down = ["j", "down"]           # remap normal-mode actions
+quit = ["q", "esc"]
 ```
+
+Theme keys: `queued`, `downloading`, `paused`, `completed`, `error`, `accent`.
+Key actions: `quit`, `down`, `up`, `first`, `last`, `details`, `add`, `paste`,
+`pause`, `delete`, `hook`, `move_down`, `move_up`, `move_top`, `move_bottom`,
+`filter`, `help`. Specs look like `j`, `G`, `ctrl-v`, `esc`, `enter`, `down`,
+`home`. Unparsable specs keep the default binding.
 
 Runtime state lives in `~/.local/share/dlm/` (`dlm.db`, the socket, and hook
 scripts). `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are honored. On first run the

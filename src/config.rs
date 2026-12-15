@@ -25,6 +25,10 @@ pub struct Config {
     pub seed: bool,
     /// Editor for writing hooks; falls back to `$EDITOR`, then `nano`.
     pub editor: Option<String>,
+    /// TUI colors.
+    pub theme: Theme,
+    /// Normal-mode key overrides.
+    pub keys: Keys,
 }
 
 impl Default for Config {
@@ -36,8 +40,48 @@ impl Default for Config {
             listen_port: 0,
             seed: false,
             editor: None,
+            theme: Theme::default(),
+            keys: Keys::default(),
         }
     }
+}
+
+/// TUI colors, as terminal color names or `#rgb` / `#rrggbb`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Theme {
+    pub queued: Option<String>,
+    pub downloading: Option<String>,
+    pub paused: Option<String>,
+    pub completed: Option<String>,
+    pub error: Option<String>,
+    /// Titles and borders.
+    pub accent: Option<String>,
+}
+
+/// Normal-mode key overrides: action name to a list of key specs.
+///
+/// Specs look like `j`, `G`, `ctrl-v`, `esc`, `enter`, `down`, `home`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keys {
+    pub quit: Option<Vec<String>>,
+    pub down: Option<Vec<String>>,
+    pub up: Option<Vec<String>>,
+    pub first: Option<Vec<String>>,
+    pub last: Option<Vec<String>>,
+    pub details: Option<Vec<String>>,
+    pub add: Option<Vec<String>>,
+    pub paste: Option<Vec<String>>,
+    pub pause: Option<Vec<String>>,
+    pub delete: Option<Vec<String>>,
+    pub hook: Option<Vec<String>>,
+    pub move_down: Option<Vec<String>>,
+    pub move_up: Option<Vec<String>>,
+    pub move_top: Option<Vec<String>>,
+    pub move_bottom: Option<Vec<String>>,
+    pub filter: Option<Vec<String>>,
+    pub help: Option<Vec<String>>,
 }
 
 impl Config {
@@ -130,6 +174,16 @@ seed = {seed}
 # Editor used to write completion hooks.
 # Falls back to $EDITOR, then nano. GUI editors need a wait flag:
 # editor = \"code -w\"
+
+# TUI colors: terminal color names or #rrggbb.
+# [theme]
+# downloading = \"cyan\"
+# error = \"red\"
+
+# Rebind normal-mode keys (action = [key specs]).
+# [keys]
+# down = [\"j\", \"down\"]
+# quit = [\"q\", \"esc\"]
 ",
         download_dir = toml_string(&config.download_dir.to_string_lossy()),
         max_concurrent = config.max_concurrent,
@@ -349,6 +403,23 @@ mod tests {
             fs::read_to_string(&path).expect("read"),
             "max_concurrent = 7\n"
         );
+    }
+
+    #[test]
+    fn parses_theme_and_keys() {
+        let config: Config =
+            toml::from_str("[theme]\ndownloading = \"magenta\"\n\n[keys]\ndown = [\"n\"]\n")
+                .expect("valid toml");
+        assert_eq!(config.theme.downloading.as_deref(), Some("magenta"));
+        assert_eq!(config.theme.paused, None);
+        assert_eq!(config.keys.down, Some(vec!["n".to_owned()]));
+        assert_eq!(config.keys.up, None);
+    }
+
+    #[test]
+    fn rejects_unknown_theme_and_key_options() {
+        assert!(toml::from_str::<Config>("[theme]\nnope = \"red\"\n").is_err());
+        assert!(toml::from_str::<Config>("[keys]\nnope = [\"x\"]\n").is_err());
     }
 
     #[test]

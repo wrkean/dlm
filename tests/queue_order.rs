@@ -57,6 +57,8 @@ fn config(dir: &Path, max_concurrent: usize) -> Config {
         listen_port: 0,
         seed: false,
         editor: None,
+        theme: dlm::config::Theme::default(),
+        keys: dlm::config::Keys::default(),
     }
 }
 

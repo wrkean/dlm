@@ -18,6 +18,11 @@ use crate::config::{Config, RuntimePaths};
 use crate::core::types::{Download, Move, Status};
 use crate::ipc::{self, DaemonStatus, Request, Response};
 
+use self::keymap::{Action, Keymap};
+use self::theme::Theme;
+
+pub mod keymap;
+pub mod theme;
 pub mod ui;
 
 /// What the UI is currently doing.
@@ -122,6 +127,10 @@ pub struct App {
     pub filter: Option<String>,
     /// Whether the details pane is expanded.
     pub show_details: bool,
+    /// Resolved colors.
+    pub theme: Theme,
+    /// Normal-mode key bindings.
+    pub keymap: Keymap,
     /// Smoothed per-download transfer speed, in bytes/second.
     speeds: HashMap<i64, SpeedSample>,
     /// Item to keep selected across a refresh (after a reorder).
@@ -139,6 +148,8 @@ impl App {
             mode: Mode::Normal,
             filter: None,
             show_details: true,
+            theme: Theme::default(),
+            keymap: Keymap::default(),
             speeds: HashMap::new(),
             follow: None,
         }
@@ -269,73 +280,83 @@ impl App {
     }
 
     fn normal_key(&mut self, key: KeyEvent) -> Option<Command> {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
+        if self.keymap.matches(Action::Quit, key) {
+            self.should_quit = true;
+            return None;
+        }
+        if self.keymap.matches(Action::Down, key) {
+            self.select(1);
+            return None;
+        }
+        if self.keymap.matches(Action::Up, key) {
+            self.select(-1);
+            return None;
+        }
+        if self.keymap.matches(Action::First, key) {
+            self.selected = 0;
+            return None;
+        }
+        if self.keymap.matches(Action::Last, key) {
+            self.selected = self.visible().len().saturating_sub(1);
+            return None;
+        }
+        if self.keymap.matches(Action::Details, key) {
+            self.show_details = !self.show_details;
+            return None;
+        }
+        if self.keymap.matches(Action::Add, key) {
+            self.mode = Mode::Add(String::new());
+            return None;
+        }
+        if self.keymap.matches(Action::Paste, key) {
+            return Some(Command::ReadClipboard);
+        }
+        if self.keymap.matches(Action::Filter, key) {
+            self.mode = Mode::Filter(self.filter.clone().unwrap_or_default());
+            return None;
+        }
+        if self.keymap.matches(Action::Help, key) {
+            self.mode = Mode::Help;
+            return None;
+        }
+        if self.keymap.matches(Action::Pause, key) {
+            return self.toggle_pause();
+        }
+        if self.keymap.matches(Action::Delete, key) {
+            if self.selected_download().is_some() {
+                self.mode = Mode::ConfirmDelete;
+            }
+            return None;
+        }
+        if self.keymap.matches(Action::Hook, key) {
+            return self.hook_key();
+        }
+        if self.keymap.matches(Action::MoveDown, key) {
+            return self.move_selected(Move::Down);
+        }
+        if self.keymap.matches(Action::MoveUp, key) {
+            return self.move_selected(Move::Up);
+        }
+        if self.keymap.matches(Action::MoveTop, key) {
+            return self.move_selected(Move::Top);
+        }
+        if self.keymap.matches(Action::MoveBottom, key) {
+            return self.move_selected(Move::Bottom);
+        }
+        None
+    }
+
+    fn hook_key(&mut self) -> Option<Command> {
+        match self
+            .selected_download()
+            .map(|download| (download.id, download.status))
+        {
+            Some((_, Status::Completed)) => {
+                self.message = Some("download already completed".to_owned());
                 None
             }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                None
-            }
-            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Some(Command::ReadClipboard)
-            }
-            KeyCode::Char('a') => {
-                self.mode = Mode::Add(String::new());
-                None
-            }
-            KeyCode::Char('/') => {
-                self.mode = Mode::Filter(self.filter.clone().unwrap_or_default());
-                None
-            }
-            KeyCode::Char('?') => {
-                self.mode = Mode::Help;
-                None
-            }
-            KeyCode::Char('p') => self.toggle_pause(),
-            KeyCode::Char('d') => {
-                if self.selected_download().is_some() {
-                    self.mode = Mode::ConfirmDelete;
-                }
-                None
-            }
-            KeyCode::Char('h') => match self
-                .selected_download()
-                .map(|download| (download.id, download.status))
-            {
-                Some((_, Status::Completed)) => {
-                    self.message = Some("download already completed".to_owned());
-                    None
-                }
-                Some((id, _)) => Some(Command::EditHook { id }),
-                None => None,
-            },
-            KeyCode::Char('J') => self.move_selected(Move::Down),
-            KeyCode::Char('K') => self.move_selected(Move::Up),
-            KeyCode::Char('g') => self.move_selected(Move::Top),
-            KeyCode::Char('G') => self.move_selected(Move::Bottom),
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.select(1);
-                None
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.select(-1);
-                None
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                None
-            }
-            KeyCode::End => {
-                self.selected = self.visible().len().saturating_sub(1);
-                None
-            }
-            KeyCode::Enter => {
-                self.show_details = !self.show_details;
-                None
-            }
-            _ => None,
+            Some((id, _)) => Some(Command::EditHook { id }),
+            None => None,
         }
     }
 
@@ -651,6 +672,8 @@ fn edit(code: KeyCode, modifiers: KeyModifiers, mut buffer: String) -> Edited {
 /// Run the interactive UI until the user quits.
 pub async fn run(paths: RuntimePaths, config: Config) -> anyhow::Result<()> {
     let mut app = App::new();
+    app.theme = Theme::from_config(&config.theme);
+    app.keymap = Keymap::from_config(&config.keys);
     refresh(&mut app, &paths).await;
 
     enable_raw_mode().context("enable raw mode")?;
@@ -1101,6 +1124,7 @@ async fn refresh(app: &mut App, paths: &RuntimePaths) {
 mod tests {
     use super::*;
     use crate::core::types::DownloadKind;
+    use crossterm::event::KeyModifiers;
     use std::path::PathBuf;
 
     fn download(id: i64, name: &str, status: Status) -> Download {
@@ -1635,6 +1659,23 @@ mod tests {
         };
         app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::SaveHookPrompt { .. }));
+    }
+
+    #[test]
+    fn remapped_keys_drive_the_ui() {
+        let mut app = app_with(vec![
+            download(1, "a", Status::Queued),
+            download(2, "b", Status::Queued),
+        ]);
+        app.keymap = Keymap::from_config(&crate::config::Keys {
+            down: Some(vec!["n".to_owned()]),
+            ..crate::config::Keys::default()
+        });
+
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.selected, 1);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected, 1, "the default binding was replaced");
     }
 
     #[test]
