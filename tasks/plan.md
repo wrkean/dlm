@@ -48,7 +48,7 @@ vertically: each phase leaves a usable, tested tool.
 
 - [x] Task 4: Range probe, segment planning, single-stream fallback
 - [x] Task 5: Parallel segmented download writing into `.part` files
-- [ ] Task 6: Resume reconciliation across kill/restart
+- [x] Task 6: Resume reconciliation across kill/restart
 - [ ] Task 7: Scheduler: concurrency limit, pause/resume, error states
 
 ### Checkpoint: HTTP engine

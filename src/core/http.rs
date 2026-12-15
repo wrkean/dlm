@@ -1,6 +1,6 @@
 //! HTTP probing and segment planning.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -217,7 +217,21 @@ pub async fn download(
     file.set_len(total).await?;
     drop(file);
 
-    let done = Arc::new(AtomicU64::new(0));
+    write_meta(
+        part_path,
+        &PartMeta {
+            url: probe.url.clone(),
+            etag: probe.etag.clone(),
+            last_modified: probe.last_modified.clone(),
+            total_bytes: total,
+        },
+    )
+    .await?;
+
+    // Resume starts from what is already on disk.
+    let done = Arc::new(AtomicU64::new(
+        segments.iter().map(|segment| segment.done_bytes).sum(),
+    ));
     let mut tasks = JoinSet::new();
     for segment in segments {
         let client = client.clone();
@@ -260,6 +274,7 @@ pub async fn download(
         .sync_all()
         .await?;
     tokio::fs::rename(part_path, final_path).await?;
+    let _ = tokio::fs::remove_file(meta_path(part_path)).await;
     Ok(())
 }
 
@@ -323,6 +338,148 @@ async fn download_segment(
         });
     }
     Ok(())
+}
+
+/// Validators and size saved beside a `.part` file so a restart can tell
+/// whether the remote file is still the same one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PartMeta {
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub total_bytes: u64,
+}
+
+/// Where the metadata for `part_path` lives (`<file>.part.meta`).
+pub fn meta_path(part_path: &Path) -> PathBuf {
+    let mut name = part_path.as_os_str().to_owned();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+async fn write_meta(part_path: &Path, meta: &PartMeta) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    tokio::fs::write(meta_path(part_path), payload).await
+}
+
+async fn read_meta(part_path: &Path) -> Option<PartMeta> {
+    let payload = tokio::fs::read(meta_path(part_path)).await.ok()?;
+    serde_json::from_slice(&payload).ok()
+}
+
+/// Reconciled state for continuing a download after a restart.
+#[derive(Debug, Clone)]
+pub struct ResumeState {
+    pub probe: Probe,
+    /// Segments to continue, with `done_bytes` matching what is on disk.
+    pub segments: Vec<Segment>,
+    /// True when partial data was discarded or the segment plan rebuilt.
+    pub restarted: bool,
+}
+
+/// Reconcile a stored download with the server and the `.part` file.
+///
+/// Restarts from scratch when the file changed on the server (ETag or
+/// Last-Modified) or the `.part` file is larger than the remote file.
+/// Rebuilds the segment plan when the stored segments do not exactly cover
+/// the file. Clamps segment progress to the bytes actually present when the
+/// `.part` file was truncated.
+pub async fn prepare_resume(
+    client: &reqwest::Client,
+    url: &str,
+    part_path: &Path,
+    stored_segments: &[Segment],
+    connections: u8,
+) -> Result<ResumeState, HttpError> {
+    let probe = probe(client, url).await?;
+    let total = probe.total_bytes.ok_or(HttpError::UnknownLength)?;
+
+    let mut restarted = false;
+    if let Some(meta) = read_meta(part_path).await
+        && (meta.total_bytes != total || validators_changed(&meta, &probe))
+    {
+        let _ = tokio::fs::remove_file(part_path).await;
+        let _ = tokio::fs::remove_file(meta_path(part_path)).await;
+        restarted = true;
+    }
+
+    let mut file_len = tokio::fs::metadata(part_path)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if file_len > total {
+        let _ = tokio::fs::remove_file(part_path).await;
+        file_len = 0;
+        restarted = true;
+    }
+
+    let mut segments = if !restarted && segments_cover(stored_segments, total) {
+        stored_segments.to_vec()
+    } else {
+        if !stored_segments.is_empty() {
+            restarted = true;
+        }
+        probe.plan(connections)
+    };
+
+    // Make sure the file is full-size before writers seek into it.
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(part_path)
+        .await?;
+    file.set_len(total).await?;
+    drop(file);
+
+    // Bytes past the old end of a truncated file are gone: reset that progress.
+    if file_len < total {
+        for segment in &mut segments {
+            let available = file_len
+                .saturating_sub(segment.start)
+                .min(segment.byte_len());
+            if segment.done_bytes > available {
+                restarted = true;
+            }
+            segment.done_bytes = segment.done_bytes.min(available);
+        }
+    }
+
+    Ok(ResumeState {
+        probe,
+        segments,
+        restarted,
+    })
+}
+
+/// Whether the server's validators differ from the ones saved at start.
+fn validators_changed(meta: &PartMeta, probe: &Probe) -> bool {
+    match (&meta.etag, &probe.etag) {
+        (Some(stored), Some(current)) => stored != current,
+        _ => match (&meta.last_modified, &probe.last_modified) {
+            (Some(stored), Some(current)) => stored != current,
+            _ => false,
+        },
+    }
+}
+
+/// Whether `segments` are contiguous, in order, in bounds, and cover the file.
+fn segments_cover(segments: &[Segment], total: u64) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    let mut expected = 0;
+    for (position, segment) in segments.iter().enumerate() {
+        if segment.idx != position as u64
+            || segment.start != expected
+            || segment.end < segment.start
+            || segment.done_bytes > segment.byte_len()
+        {
+            return false;
+        }
+        expected = segment.end + 1;
+    }
+    expected == total
 }
 
 #[cfg(test)]
@@ -399,5 +556,56 @@ mod tests {
             last_modified: None,
         };
         assert!(probe.plan(8).is_empty());
+    }
+
+    #[test]
+    fn segment_validation_requires_exact_coverage() {
+        let segments = plan_segments(100, 4);
+        assert!(segments_cover(&segments, 100));
+        assert!(!segments_cover(&segments, 101));
+        assert!(!segments_cover(&[], 100));
+
+        let mut gapped = segments.clone();
+        gapped[2].start += 1;
+        assert!(!segments_cover(&gapped, 100));
+
+        let mut out_of_order = segments.clone();
+        out_of_order.swap(0, 1);
+        assert!(!segments_cover(&out_of_order, 100));
+
+        let mut overdone = segments;
+        overdone[0].done_bytes = overdone[0].byte_len() + 1;
+        assert!(!segments_cover(&overdone, 100));
+    }
+
+    #[test]
+    fn validators_detect_changes() {
+        let probe = |etag: Option<&str>, last_modified: Option<&str>| Probe {
+            url: "http://example.com/file".to_owned(),
+            total_bytes: Some(10),
+            accepts_ranges: true,
+            etag: etag.map(str::to_owned),
+            last_modified: last_modified.map(str::to_owned),
+        };
+        let meta = PartMeta {
+            url: "http://example.com/file".to_owned(),
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: Some("Mon".to_owned()),
+            total_bytes: 10,
+        };
+
+        assert!(!validators_changed(
+            &meta,
+            &probe(Some("\"v1\""), Some("Mon"))
+        ));
+        assert!(validators_changed(
+            &meta,
+            &probe(Some("\"v2\""), Some("Mon"))
+        ));
+        // Falls back to Last-Modified when the server drops the ETag.
+        assert!(!validators_changed(&meta, &probe(None, Some("Mon"))));
+        assert!(validators_changed(&meta, &probe(None, Some("Tue"))));
+        // Nothing to compare against: assume unchanged.
+        assert!(!validators_changed(&meta, &probe(None, None)));
     }
 }
