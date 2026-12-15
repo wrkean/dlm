@@ -215,7 +215,17 @@ pub fn derive_name(source: &str) -> String {
     if source.starts_with("magnet:") {
         return "torrent".to_owned();
     }
-    let path = source.split(['?', '#']).next().unwrap_or(source);
+    let (path, query) = match source.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (source, None),
+    };
+    // Signed links often carry the real filename in the query string.
+    if let Some(query) = query
+        && let Some(name) = filename_from_query(query)
+    {
+        return name;
+    }
+    let path = path.split('#').next().unwrap_or(path);
     let candidate = path
         .trim_end_matches('/')
         .rsplit('/')
@@ -223,6 +233,24 @@ pub fn derive_name(source: &str) -> String {
         .unwrap_or_default();
     let decoded = percent_decode(candidate);
     sanitize_filename(&decoded).unwrap_or_else(|| "download".to_owned())
+}
+
+/// Filename hints from query parameters used by S3/GitHub-style links.
+fn filename_from_query(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if matches!(key, "response-content-disposition" | "rscd" | "filename") {
+            let decoded = percent_decode(&value.replace('+', " "));
+            if let Some(name) =
+                filename_from_disposition(&decoded).and_then(|name| sanitize_filename(&name))
+            {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// Split `total` bytes into at most `connections` contiguous segments.
@@ -695,6 +723,18 @@ mod tests {
         assert_eq!(
             derive_name("https://example.com/My%20File.zip"),
             "My File.zip"
+        );
+        assert_eq!(
+            derive_name(
+                "https://release-assets.githubusercontent.com/asset/99bbf5d3?sp=r&rscd=attachment%3B+filename%3DTolSetup_v0.1.2.exe&sig=x"
+            ),
+            "TolSetup_v0.1.2.exe"
+        );
+        assert_eq!(
+            derive_name(
+                "https://example.com/a.bin?response-content-disposition=attachment%3B%20filename%3Dreal.bin"
+            ),
+            "real.bin"
         );
     }
 

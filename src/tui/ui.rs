@@ -119,24 +119,29 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let mut lines = vec![
-        Line::from(format!("{} (#{})", download.name, download.id)),
-        Line::from(format!("source: {}", download.source)),
-        Line::from(format!("dir:    {}", download.dir.display())),
-        Line::from(format!(
-            "size:   {} / {}",
-            format_bytes(download.done_bytes),
-            download
-                .total_bytes
-                .map_or_else(|| "-".to_owned(), format_bytes)
-        )),
-    ];
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![Line::from(format!("{} (#{})", download.name, download.id))];
     if let Some(error) = &download.error {
         lines.push(Line::from(Span::styled(
-            format!("error: {error}"),
+            format!("error:  {error}"),
             Style::default().fg(app.theme.error),
         )));
     }
+    lines.push(Line::from(format!(
+        "source: {}",
+        ellipsize(&download.source, width.saturating_sub(8))
+    )));
+    lines.push(Line::from(format!(
+        "dir:    {}",
+        ellipsize(&download.dir.display().to_string(), width.saturating_sub(8))
+    )));
+    lines.push(Line::from(format!(
+        "size:   {} / {}",
+        format_bytes(download.done_bytes),
+        download
+            .total_bytes
+            .map_or_else(|| "-".to_owned(), format_bytes)
+    )));
     if let Some(speed) = app.speed(download.id) {
         lines.push(Line::from(format!("speed:  {}", format_rate(speed))));
     }
