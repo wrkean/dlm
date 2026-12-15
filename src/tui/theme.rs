@@ -20,8 +20,8 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            queued: Color::Gray,
-            downloading: Color::Cyan,
+            queued: Color::DarkGray,
+            downloading: Color::LightGreen,
             paused: Color::Yellow,
             completed: Color::Green,
             error: Color::Red,
@@ -141,6 +141,7 @@ mod tests {
     #[test]
     fn maps_status_to_its_color() {
         let theme = Theme::default();
+        assert_eq!(theme.status(Status::Downloading), Color::LightGreen);
         assert_eq!(theme.status(Status::Paused), Color::Yellow);
         assert_eq!(theme.status(Status::Error), Color::Red);
     }

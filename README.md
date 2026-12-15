@@ -74,8 +74,11 @@ seed = false                   # keep seeding completed torrents
 editor = "code -w"             # hook editor (default: $EDITOR, then nano)
 
 [theme]
-accent = "green"               # panel titles; the default theme
-downloading = "cyan"           # color names or #rrggbb
+accent = "green"               # panel titles; the default green palette
+queued = "dark-gray"
+downloading = "light-green"
+paused = "yellow"
+completed = "green"
 error = "red"
 
 [keys]

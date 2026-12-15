@@ -178,7 +178,10 @@ seed = {seed}
 # TUI colors: terminal color names or #rrggbb.
 # [theme]
 # accent = \"green\"
-# downloading = \"cyan\"
+# queued = \"dark-gray\"
+# downloading = \"light-green\"
+# paused = \"yellow\"
+# completed = \"green\"
 # error = \"red\"
 
 # Rebind normal-mode keys (action = [key specs]).
