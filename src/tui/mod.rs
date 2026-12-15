@@ -736,15 +736,30 @@ async fn run_editor_session(
     outcome.map_err(|error| format!("editor: {error}"))
 }
 
-async fn script_is_empty(file: &Path) -> bool {
-    tokio::fs::metadata(file)
-        .await
-        .map(|metadata| metadata.len() == 0)
-        .unwrap_or(true)
+/// Whether a hook script contains anything that actually runs.
+///
+/// A template saved untouched is only comments and blank lines: it is not a
+/// hook and must not be kept.
+async fn script_has_commands(file: &Path) -> bool {
+    let Ok(contents) = tokio::fs::read_to_string(file).await else {
+        return false;
+    };
+    contents
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
 }
 
-/// Edit a download's hook script in `$EDITOR`, then attach it. An emptied
-/// script detaches the hook.
+async fn set_hook(paths: &RuntimePaths, id: i64, hook: Option<String>) -> Result<(), String> {
+    match ipc::call(&paths.socket, &Request::SetHook { id, hook }).await {
+        Ok(Response::Ok) => Ok(()),
+        Ok(Response::Error { message }) => Err(message),
+        Ok(_) => Err("unexpected response from daemon".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Edit a download's hook script in `$EDITOR`, then attach it. A script
+/// without commands is deleted and the hook detached.
 async fn edit_hook(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     paths: &RuntimePaths,
@@ -761,7 +776,7 @@ async fn edit_hook(
              # Runs when download #{id} completes.\n\
              # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
              # Output is appended to {id}.log next to this script.\n\
-             # Empty this file to detach the hook.\n\n"
+             # Add no commands to detach the hook.\n\n"
         );
         tokio::fs::write(&file, template)
             .await
@@ -770,12 +785,11 @@ async fn edit_hook(
 
     run_editor_session(terminal, &file).await?;
 
-    let hook = (!script_is_empty(&file).await).then(|| file.to_string_lossy().into_owned());
-    match ipc::call(&paths.socket, &Request::SetHook { id, hook }).await {
-        Ok(Response::Ok) => Ok(()),
-        Ok(Response::Error { message }) => Err(message),
-        Ok(_) => Err("unexpected response from daemon".to_owned()),
-        Err(error) => Err(error.to_string()),
+    if script_has_commands(&file).await {
+        set_hook(paths, id, Some(file.to_string_lossy().into_owned())).await
+    } else {
+        let _ = tokio::fs::remove_file(&file).await;
+        set_hook(paths, id, None).await
     }
 }
 
@@ -817,7 +831,7 @@ async fn edit_pending_hook(
         .map_err(|error| format!("write hook script: {error}"))?;
 
     run_editor_session(terminal, &file).await?;
-    if script_is_empty(&file).await {
+    if !script_has_commands(&file).await {
         let _ = tokio::fs::remove_file(&file).await;
         return Ok(None);
     }
@@ -1253,6 +1267,23 @@ mod tests {
                 source: "u".to_owned()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn comment_only_scripts_are_not_hooks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("hook.sh");
+        tokio::fs::write(&file, "#!/bin/sh\n# just a comment\n\n")
+            .await
+            .expect("write");
+        assert!(!script_has_commands(&file).await);
+
+        tokio::fs::write(&file, "#!/bin/sh\necho done\n")
+            .await
+            .expect("write");
+        assert!(script_has_commands(&file).await);
+
+        assert!(!script_has_commands(&dir.path().join("missing.sh")).await);
     }
 
     #[test]

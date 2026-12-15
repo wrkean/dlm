@@ -198,7 +198,7 @@ fn draw_hook_confirm(frame: &mut Frame, source: &str, area: Rect) {
     frame.render_widget(Clear, popup);
     let width = popup.width.saturating_sub(2) as usize;
     let text = format!(
-        "{}\n\nAttach a completion hook?\n\ny: edit the script   n / Esc: download without",
+        "{}\n\nAttach a completion hook?\n\ny: new script   l: load saved hook   n / Esc: download without",
         ellipsize(source, width)
     );
     let paragraph = Paragraph::new(text)
