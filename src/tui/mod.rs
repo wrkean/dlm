@@ -30,6 +30,8 @@ pub enum Mode {
     Filter(String),
     /// Confirming clipboard content before adding it.
     ConfirmPaste(String),
+    /// Asking whether to attach a completion hook to a new download.
+    ConfirmHook(String),
     /// Waiting for y/x/n on a delete.
     ConfirmDelete,
     /// Help overlay is open.
@@ -40,6 +42,11 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Add {
+        source: String,
+        hook: Option<String>,
+    },
+    /// Open the editor for a new download's hook before adding it.
+    EditNewHook {
         source: String,
     },
     /// Read the clipboard and show a confirmation popup.
@@ -208,6 +215,7 @@ impl App {
             Mode::Add(buffer) => self.add_key(key, buffer),
             Mode::Filter(buffer) => self.filter_key(key, buffer),
             Mode::ConfirmPaste(source) => self.paste_confirm_key(key, source),
+            Mode::ConfirmHook(source) => self.hook_confirm_key(key, source),
         }
     }
 
@@ -293,7 +301,9 @@ impl App {
                 if source.trim().is_empty() {
                     None
                 } else {
-                    Some(Command::Add { source })
+                    // Ask about a hook before the download can start.
+                    self.mode = Mode::ConfirmHook(source);
+                    None
                 }
             }
         }
@@ -347,8 +357,23 @@ impl App {
 
     fn paste_confirm_key(&mut self, key: KeyEvent, source: String) -> Option<Command> {
         match key.code {
-            KeyCode::Enter | KeyCode::Char('y') => Some(Command::Add { source }),
+            KeyCode::Enter | KeyCode::Char('y') => {
+                self.mode = Mode::ConfirmHook(source);
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// Hook decision for a new download: y edits a script, n/Esc skips.
+    fn hook_confirm_key(&mut self, key: KeyEvent, source: String) -> Option<Command> {
+        match key.code {
+            KeyCode::Char('y') => Some(Command::EditNewHook { source }),
+            KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add { source, hook: None }),
+            _ => {
+                self.mode = Mode::ConfirmHook(source);
+                None
+            }
         }
     }
 
@@ -492,6 +517,17 @@ async fn event_loop(
                                 }
                                 refresh(app, paths).await;
                             }
+                            Command::EditNewHook { source } => {
+                                let hook = match edit_pending_hook(terminal, paths).await {
+                                    Ok(hook) => hook,
+                                    Err(message) => {
+                                        app.message = Some(message);
+                                        None
+                                    }
+                                };
+                                execute(Command::Add { source, hook }, paths).await;
+                                refresh(app, paths).await;
+                            }
                             command => {
                                 execute(command, paths).await;
                                 refresh(app, paths).await;
@@ -544,12 +580,12 @@ async fn execute(command: Command, paths: &RuntimePaths) {
         // Handled by the event loop, which reads the clipboard off-thread.
         Command::ReadClipboard => return,
         // Handled by the event loop, which suspends the TUI for the editor.
-        Command::EditHook { .. } => return,
-        Command::Add { source } => Request::Add {
+        Command::EditHook { .. } | Command::EditNewHook { .. } => return,
+        Command::Add { source, hook } => Request::Add {
             source,
             dir: None,
             name: None,
-            hook: None,
+            hook,
         },
         Command::Pause { id } => Request::Pause { id },
         Command::Resume { id } => Request::Resume { id },
@@ -613,6 +649,23 @@ async fn run_editor(file: &Path) -> std::io::Result<()> {
     }
 }
 
+async fn run_editor_session(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    file: &Path,
+) -> Result<(), String> {
+    suspend(terminal).map_err(|error| format!("suspend TUI: {error}"))?;
+    let outcome = run_editor(file).await;
+    restore(terminal).map_err(|error| format!("restore TUI: {error}"))?;
+    outcome.map_err(|error| format!("editor: {error}"))
+}
+
+async fn script_is_empty(file: &Path) -> bool {
+    tokio::fs::metadata(file)
+        .await
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(true)
+}
+
 /// Edit a download's hook script in `$EDITOR`, then attach it. An emptied
 /// script detaches the hook.
 async fn edit_hook(
@@ -638,22 +691,45 @@ async fn edit_hook(
             .map_err(|error| format!("write hook script: {error}"))?;
     }
 
-    suspend(terminal).map_err(|error| format!("suspend TUI: {error}"))?;
-    let outcome = run_editor(&file).await;
-    restore(terminal).map_err(|error| format!("restore TUI: {error}"))?;
-    outcome.map_err(|error| format!("editor: {error}"))?;
+    run_editor_session(terminal, &file).await?;
 
-    let empty = tokio::fs::metadata(&file)
-        .await
-        .map(|metadata| metadata.len() == 0)
-        .unwrap_or(true);
-    let hook = (!empty).then(|| file.to_string_lossy().into_owned());
+    let hook = (!script_is_empty(&file).await).then(|| file.to_string_lossy().into_owned());
     match ipc::call(&paths.socket, &Request::SetHook { id, hook }).await {
         Ok(Response::Ok) => Ok(()),
         Ok(Response::Error { message }) => Err(message),
         Ok(_) => Err("unexpected response from daemon".to_owned()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Edit a hook script for a download that has not been enqueued yet.
+async fn edit_pending_hook(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    paths: &RuntimePaths,
+) -> Result<Option<String>, String> {
+    let dir = paths.hooks_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| format!("create hooks directory: {error}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let file = dir.join(format!("hook-{stamp}.sh"));
+    let template = "#!/bin/sh\n\
+                    # Runs when the download completes.\n\
+                    # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
+                    # Output is appended to the .log next to this script.\n\n";
+    tokio::fs::write(&file, template)
+        .await
+        .map_err(|error| format!("write hook script: {error}"))?;
+
+    run_editor_session(terminal, &file).await?;
+    if script_is_empty(&file).await {
+        let _ = tokio::fs::remove_file(&file).await;
+        return Ok(None);
+    }
+    Ok(Some(file.to_string_lossy().into_owned()))
 }
 
 /// One poll of the daemon's state.
@@ -756,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn add_mode_collects_text_and_submits() {
+    fn add_mode_collects_text_and_asks_about_a_hook() {
         let mut app = App::new();
         app.handle_key(key(KeyCode::Char('a')));
         assert_eq!(app.mode, Mode::Add(String::new()));
@@ -764,14 +840,42 @@ mod tests {
         for character in "https://example.com/f.bin".chars() {
             app.handle_key(key(KeyCode::Char(character)));
         }
-        let command = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
         assert_eq!(
-            command,
+            app.mode,
+            Mode::ConfirmHook("https://example.com/f.bin".to_owned())
+        );
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('n'))),
             Some(Command::Add {
+                source: "https://example.com/f.bin".to_owned(),
+                hook: None,
+            })
+        );
+    }
+
+    #[test]
+    fn hook_dialog_can_open_the_editor() {
+        let mut app = App::new();
+        app.mode = Mode::ConfirmHook("https://example.com/f.bin".to_owned());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Some(Command::EditNewHook {
                 source: "https://example.com/f.bin".to_owned()
             })
         );
-        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn hook_dialog_ignores_other_keys() {
+        let mut app = App::new();
+        app.mode = Mode::ConfirmHook("https://example.com/f.bin".to_owned());
+        assert_eq!(app.handle_key(key(KeyCode::Char('z'))), None);
+        assert_eq!(
+            app.mode,
+            Mode::ConfirmHook("https://example.com/f.bin".to_owned())
+        );
     }
 
     #[test]
@@ -891,13 +995,11 @@ mod tests {
         );
 
         let event = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.handle_key(event), None);
         assert_eq!(
-            app.handle_key(event),
-            Some(Command::Add {
-                source: "https://example.com/file.bin".to_owned()
-            })
+            app.mode,
+            Mode::ConfirmHook("https://example.com/file.bin".to_owned())
         );
-        assert_eq!(app.mode, Mode::Normal);
 
         app.show_paste("https://example.com/other.bin".to_owned());
         assert_eq!(app.handle_key(key(KeyCode::Esc)), None);

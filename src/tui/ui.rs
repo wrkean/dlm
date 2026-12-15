@@ -29,6 +29,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     match &app.mode {
         Mode::Help => draw_help(frame, frame.area()),
         Mode::ConfirmPaste(content) => draw_paste_confirm(frame, content, frame.area()),
+        Mode::ConfirmHook(source) => draw_hook_confirm(frame, source, frame.area()),
         _ => {}
     }
 }
@@ -153,6 +154,9 @@ fn footer_text(app: &App) -> String {
         Mode::ConfirmPaste(_) => {
             "add clipboard content to the queue?  Enter/y: add · n/Esc: cancel".to_owned()
         }
+        Mode::ConfirmHook(_) => {
+            "attach a completion hook?  y: edit script · n/Esc: download without".to_owned()
+        }
         Mode::ConfirmDelete => {
             "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
                 .to_owned()
@@ -175,6 +179,18 @@ fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
                 .borders(Borders::ALL)
                 .title("Add to queue?"),
         )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
+}
+
+fn draw_hook_confirm(frame: &mut Frame, source: &str, area: Rect) {
+    let popup = centered(area, 70, 8);
+    frame.render_widget(Clear, popup);
+    let text = format!(
+        "{source}\n\nAttach a completion hook?\n\ny: edit the script   n / Esc: download without"
+    );
+    let paragraph = Paragraph::new(text)
+        .block(Block::default().borders(Borders::ALL).title("Add download"))
         .wrap(Wrap { trim: true });
     frame.render_widget(paragraph, popup);
 }
