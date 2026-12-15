@@ -1,0 +1,246 @@
+//! Configuration loading and XDG path resolution.
+
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Runtime configuration, loaded from `~/.config/dlm/config.toml`.
+///
+/// Every field is optional in the file: missing keys keep their defaults.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Directory downloads are written to.
+    pub download_dir: PathBuf,
+    /// Maximum number of simultaneous downloads.
+    pub max_concurrent: usize,
+    /// Parallel connections per HTTP download.
+    pub connections_per_download: u8,
+    /// Torrent listen port; `0` picks a random free port.
+    pub listen_port: u16,
+    /// Keep seeding completed torrents.
+    pub seed: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            download_dir: default_download_dir(),
+            max_concurrent: 3,
+            connections_per_download: 8,
+            listen_port: 0,
+            seed: false,
+        }
+    }
+}
+
+impl Config {
+    /// Load configuration from `explicit`, or the default path when `None`.
+    ///
+    /// A missing default file yields defaults; a missing explicit file is an
+    /// error.
+    pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
+        let path = explicit.map_or_else(config_path, Path::to_path_buf);
+        let mut config = match fs::read_to_string(&path) {
+            Ok(contents) => toml::from_str(&contents).map_err(|source| ConfigError::Parse {
+                path: path.clone(),
+                source,
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound && explicit.is_none() => {
+                Self::default()
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(ConfigError::NotFound(path));
+            }
+            Err(source) => return Err(ConfigError::Read { path, source }),
+        };
+        config.download_dir = expand_tilde(&config.download_dir);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_concurrent == 0 {
+            return Err(ConfigError::Invalid(
+                "max_concurrent must be at least 1".to_owned(),
+            ));
+        }
+        if self.connections_per_download == 0 {
+            return Err(ConfigError::Invalid(
+                "connections_per_download must be at least 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Errors produced while loading configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("invalid config: {0}")]
+    Invalid(String),
+    #[error("config file not found: {0}")]
+    NotFound(PathBuf),
+}
+
+/// The user's home directory (`.` when `HOME` is unset).
+pub fn home_dir() -> PathBuf {
+    env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Keep only absolute XDG values; the spec says relative ones are ignored.
+fn xdg_dir_from(raw: Option<PathBuf>) -> Option<PathBuf> {
+    raw.filter(|path| path.is_absolute())
+}
+
+fn xdg_dir(variable: &str) -> Option<PathBuf> {
+    xdg_dir_from(env::var_os(variable).map(PathBuf::from))
+}
+
+fn config_dir_from(xdg_config_home: Option<PathBuf>, home: &Path) -> PathBuf {
+    xdg_config_home
+        .unwrap_or_else(|| home.join(".config"))
+        .join("dlm")
+}
+
+fn data_dir_from(xdg_data_home: Option<PathBuf>, home: &Path) -> PathBuf {
+    xdg_data_home
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("dlm")
+}
+
+/// `$XDG_CONFIG_HOME/dlm` (default `~/.config/dlm`).
+pub fn config_dir() -> PathBuf {
+    config_dir_from(xdg_dir("XDG_CONFIG_HOME"), &home_dir())
+}
+
+/// The configuration file path.
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+/// `$XDG_DATA_HOME/dlm` (default `~/.local/share/dlm`).
+pub fn data_dir() -> PathBuf {
+    data_dir_from(xdg_dir("XDG_DATA_HOME"), &home_dir())
+}
+
+/// The SQLite database holding the queue.
+pub fn database_path() -> PathBuf {
+    data_dir().join("dlm.db")
+}
+
+/// The daemon's Unix socket.
+pub fn socket_path() -> PathBuf {
+    data_dir().join("socket")
+}
+
+/// The default download directory (`~/Downloads`).
+pub fn default_download_dir() -> PathBuf {
+    home_dir().join("Downloads")
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => home_dir().join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_config_home_takes_precedence() {
+        let dir = config_dir_from(Some(PathBuf::from("/xdg/config")), Path::new("/home/user"));
+        assert_eq!(dir, Path::new("/xdg/config/dlm"));
+    }
+
+    #[test]
+    fn config_dir_falls_back_to_home() {
+        let dir = config_dir_from(None, Path::new("/home/user"));
+        assert_eq!(dir, Path::new("/home/user/.config/dlm"));
+    }
+
+    #[test]
+    fn data_dir_falls_back_to_home() {
+        let dir = data_dir_from(None, Path::new("/home/user"));
+        assert_eq!(dir, Path::new("/home/user/.local/share/dlm"));
+    }
+
+    #[test]
+    fn relative_or_empty_xdg_values_are_ignored() {
+        assert_eq!(xdg_dir_from(Some(PathBuf::from("relative/dir"))), None);
+        assert_eq!(xdg_dir_from(Some(PathBuf::from(""))), None);
+        assert_eq!(
+            xdg_dir_from(Some(PathBuf::from("/absolute"))),
+            Some(PathBuf::from("/absolute"))
+        );
+    }
+
+    #[test]
+    fn defaults_match_the_spec() {
+        let config = Config::default();
+        assert_eq!(config.max_concurrent, 3);
+        assert_eq!(config.connections_per_download, 8);
+        assert_eq!(config.listen_port, 0);
+        assert!(!config.seed);
+        assert!(config.download_dir.ends_with("Downloads"));
+    }
+
+    #[test]
+    fn partial_toml_overrides_only_given_keys() {
+        let config: Config = toml::from_str("max_concurrent = 5").expect("valid toml");
+        assert_eq!(config.max_concurrent, 5);
+        assert_eq!(config.connections_per_download, 8);
+        assert_eq!(config.listen_port, 0);
+    }
+
+    #[test]
+    fn load_reads_file_and_expands_tilde() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "download_dir = \"~/dl\"\nmax_concurrent = 2\n").expect("write config");
+
+        let config = Config::load(Some(&path)).expect("load config");
+
+        assert_eq!(config.max_concurrent, 2);
+        assert_eq!(config.download_dir, home_dir().join("dl"));
+    }
+
+    #[test]
+    fn load_missing_explicit_file_is_an_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("missing.toml");
+        assert!(matches!(
+            Config::load(Some(&path)),
+            Err(ConfigError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn load_rejects_zero_concurrency() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "max_concurrent = 0\n").expect("write config");
+        assert!(matches!(
+            Config::load(Some(&path)),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+}
