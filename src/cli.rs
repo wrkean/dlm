@@ -33,8 +33,19 @@ pub enum Command {
     Resume(TargetArgs),
     /// Reorder a download in the queue
     Move(MoveArgs),
+    /// Remove a download from the queue
+    Remove(RemoveArgs),
     /// Run the daemon in the foreground
     Daemon,
+}
+
+#[derive(Debug, Args)]
+pub struct RemoveArgs {
+    /// Download id
+    pub id: i64,
+    /// Also delete the downloaded files
+    #[arg(long)]
+    pub delete_files: bool,
 }
 
 #[derive(Debug, Args)]

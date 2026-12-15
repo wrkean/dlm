@@ -200,6 +200,33 @@ async fn pauses_and_resumes_a_download() {
 }
 
 #[tokio::test]
+async fn removes_a_download_from_the_queue() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let id = add(&paths.socket, &base, "x.bin").await;
+    wait_status(&paths.socket, id, Status::Downloading).await;
+
+    match call(
+        &paths.socket,
+        &Request::Remove {
+            id,
+            delete_files: true,
+        },
+    )
+    .await
+    {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert!(list(&paths.socket).await.is_empty());
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
 async fn resumes_the_queue_after_a_daemon_restart() {
     let base = serve().await;
     let dir = tempfile::tempdir().expect("temp dir");

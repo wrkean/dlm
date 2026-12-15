@@ -32,6 +32,22 @@ async fn main() -> anyhow::Result<()> {
                 other => anyhow::bail!("unexpected response: {other:?}"),
             }
         }
+        Some(Command::Remove(args)) => {
+            daemon::ensure_running(&paths, cli.config.as_deref()).await?;
+            match ipc::call(
+                &paths.socket,
+                &Request::Remove {
+                    id: args.id,
+                    delete_files: args.delete_files,
+                },
+            )
+            .await?
+            {
+                Response::Ok => println!("removed #{}", args.id),
+                Response::Error { message } => anyhow::bail!(message),
+                other => anyhow::bail!("unexpected response: {other:?}"),
+            }
+        }
         Some(Command::Daemon) => daemon::run(config, paths).await?,
         Some(Command::Add(args)) => {
             daemon::ensure_running(&paths, cli.config.as_deref()).await?;

@@ -32,6 +32,11 @@ pub enum Request {
         id: i64,
         direction: Move,
     },
+    /// Delete a download from the queue, optionally with its files.
+    Remove {
+        id: i64,
+        delete_files: bool,
+    },
     /// Stop the daemon (used by tests and tooling).
     Shutdown,
 }

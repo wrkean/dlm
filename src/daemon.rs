@@ -203,8 +203,43 @@ fn dispatch(
                 ),
             }
         }
+        Request::Remove { id, delete_files } => {
+            scheduler.pause(Some(id));
+            (remove_download(store, id, delete_files), false)
+        }
         Request::Shutdown => (Response::Ok, true),
     }
+}
+
+fn remove_download(store: &Mutex<Store>, id: i64, delete_files: bool) -> Response {
+    let Ok(mut store) = store.lock() else {
+        return Response::Error {
+            message: "store lock poisoned".to_owned(),
+        };
+    };
+    let download = match store.get(id) {
+        Ok(download) => download,
+        Err(error) => {
+            return Response::Error {
+                message: error.to_string(),
+            };
+        }
+    };
+    if let Err(error) = store.remove(id) {
+        return Response::Error {
+            message: error.to_string(),
+        };
+    }
+    drop(store);
+
+    if delete_files {
+        let final_path = download.dir.join(&download.name);
+        let part_path = download.dir.join(format!("{}.part", download.name));
+        let _ = std::fs::remove_file(&final_path);
+        let _ = std::fs::remove_file(&part_path);
+        let _ = std::fs::remove_file(crate::core::http::meta_path(&part_path));
+    }
+    Response::Ok
 }
 
 fn add(
