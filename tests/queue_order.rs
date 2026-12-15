@@ -83,6 +83,7 @@ async fn add(socket: &Path, base: &str, name: &str) -> i64 {
             source: format!("{base}/slow"),
             dir: None,
             name: Some(name.to_owned()),
+            hook: None,
         },
     )
     .await
@@ -99,6 +100,7 @@ async fn add_source(socket: &Path, source: &str) -> i64 {
             source: source.to_owned(),
             dir: None,
             name: None,
+            hook: None,
         },
     )
     .await
@@ -277,6 +279,55 @@ async fn adopts_the_server_filename_for_auto_named_downloads() {
         std::fs::read(dir.path().join("real-name.bin")).expect("read"),
         DATA
     );
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
+async fn runs_the_completion_hook_with_the_final_path() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let marker = dir.path().join("hook-ran");
+    let script = dir.path().join("hook.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho \"$1\" > \"{}\"\n", marker.display()),
+    )
+    .expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("chmod");
+    }
+
+    let id = match call(
+        &paths.socket,
+        &Request::Add {
+            source: format!("{base}/named"),
+            dir: None,
+            name: None,
+            hook: Some(script.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    {
+        Response::Added { download } => download.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    wait_status(&paths.socket, id, Status::Completed).await;
+
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recorded = std::fs::read_to_string(&marker).expect("hook ran");
+    assert!(recorded.trim().ends_with("real-name.bin"), "{recorded}");
 
     stop(&paths.socket, handle).await;
 }

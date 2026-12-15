@@ -40,6 +40,7 @@ async fn daemon_serves_requests_and_persists_across_restart() {
             source: "http://127.0.0.1:1/file.zip".into(),
             dir: None,
             name: None,
+            hook: None,
         },
     )
     .await

@@ -173,7 +173,12 @@ fn dispatch(
     started: Instant,
 ) -> (Response, bool) {
     match request {
-        Request::Add { source, dir, name } => (add(store, config, source, dir, name), false),
+        Request::Add {
+            source,
+            dir,
+            name,
+            hook,
+        } => (add(store, config, source, dir, name, hook), false),
         Request::List => (list(store), false),
         Request::Status => (status(store, started), false),
         Request::Pause { id } => {
@@ -248,6 +253,7 @@ fn add(
     source: String,
     dir: Option<PathBuf>,
     name: Option<String>,
+    hook: Option<String>,
 ) -> Response {
     let name = name.unwrap_or_else(|| crate::core::http::derive_name(&source));
     let dir = dir.unwrap_or_else(|| config.download_dir.clone());
@@ -261,6 +267,7 @@ fn add(
         source,
         name,
         dir,
+        hook,
     };
 
     let Ok(store) = store.lock() else {

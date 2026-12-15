@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     total_bytes INTEGER,
     done_bytes INTEGER NOT NULL DEFAULT 0,
     error TEXT,
+    hook TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS http_segments (
 "#;
 
 const SELECT_DOWNLOADS: &str = "SELECT id, kind, source, name, dir, status, queue_pos, \
-     total_bytes, done_bytes, error, created_at, updated_at FROM downloads";
+     total_bytes, done_bytes, error, hook, created_at, updated_at FROM downloads";
 
 /// Errors produced by the store.
 #[derive(Debug, thiserror::Error)]
@@ -91,7 +92,22 @@ impl Store {
         self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
         self.conn.execute_batch(SCHEMA)?;
-        self.conn.pragma_update(None, "user_version", 1)?;
+        // Additive migration: databases created before the hook column.
+        let has_hook = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('downloads')")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            names
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|name| name == "hook")
+        };
+        if !has_hook {
+            self.conn
+                .execute_batch("ALTER TABLE downloads ADD COLUMN hook TEXT")?;
+        }
+        self.conn.pragma_update(None, "user_version", 2)?;
         Ok(())
     }
 
@@ -103,13 +119,15 @@ impl Store {
             |row| row.get(0),
         )?;
         self.conn.execute(
-            "INSERT INTO downloads (kind, source, name, dir, queue_pos) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO downloads (kind, source, name, dir, queue_pos, hook) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 new.kind.as_str(),
                 new.source,
                 new.name,
                 new.dir.to_string_lossy(),
-                next
+                next,
+                new.hook
             ],
         )?;
         self.get(self.conn.last_insert_rowid())
@@ -352,8 +370,9 @@ fn download_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
         total_bytes: row.get::<_, Option<i64>>(7)?.map(|value| value as u64),
         done_bytes: row.get::<_, i64>(8)? as u64,
         error: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        hook: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -368,6 +387,7 @@ mod tests {
             source: format!("https://example.com/{name}"),
             name: name.to_owned(),
             dir: PathBuf::from("/tmp/Downloads"),
+            hook: None,
         }
     }
 
@@ -513,6 +533,52 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0], segments[0]);
         assert_eq!(stored[1].done_bytes, 42);
+    }
+
+    #[test]
+    fn persists_a_completion_hook() {
+        let store = Store::open_in_memory().expect("store");
+        let id = store
+            .add(&NewDownload {
+                hook: Some("/tmp/hook.sh".to_owned()),
+                ..new_download("file")
+            })
+            .expect("add")
+            .id;
+        assert_eq!(
+            store.get(id).expect("get").hook.as_deref(),
+            Some("/tmp/hook.sh")
+        );
+    }
+
+    #[test]
+    fn migrates_a_database_without_the_hook_column() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("dlm.db");
+        {
+            let conn = Connection::open(&path).expect("raw db");
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    dir TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    queue_pos INTEGER NOT NULL,
+                    total_bytes INTEGER,
+                    done_bytes INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    created_at TEXT NOT NULL DEFAULT 'now',
+                    updated_at TEXT NOT NULL DEFAULT 'now'
+                );",
+            )
+            .expect("old schema");
+        }
+
+        let store = Store::open(&path).expect("open migrates");
+        let id = store.add(&new_download("file")).expect("add").id;
+        assert_eq!(store.get(id).expect("get").hook, None);
     }
 
     #[test]

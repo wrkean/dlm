@@ -525,6 +525,7 @@ async fn execute(command: Command, paths: &RuntimePaths) {
             source,
             dir: None,
             name: None,
+            hook: None,
         },
         Command::Pause { id } => Request::Pause { id },
         Command::Resume { id } => Request::Resume { id },
@@ -580,6 +581,7 @@ mod tests {
             total_bytes: Some(100),
             done_bytes: 0,
             error: None,
+            hook: None,
             created_at: "now".to_owned(),
             updated_at: "now".to_owned(),
         }

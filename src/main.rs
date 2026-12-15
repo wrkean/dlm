@@ -63,6 +63,9 @@ async fn main() -> anyhow::Result<()> {
                     source: args.source,
                     dir: args.dir,
                     name: args.name,
+                    hook: args
+                        .on_complete
+                        .map(|path| path.to_string_lossy().into_owned()),
                 },
             )
             .await?;

@@ -85,6 +85,8 @@ pub struct Download {
     pub total_bytes: Option<u64>,
     pub done_bytes: u64,
     pub error: Option<String>,
+    /// Script run by the daemon when the download completes.
+    pub hook: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -96,6 +98,7 @@ pub struct NewDownload {
     pub source: String,
     pub name: String,
     pub dir: PathBuf,
+    pub hook: Option<String>,
 }
 
 /// One byte range of an HTTP download, with its own resume progress.

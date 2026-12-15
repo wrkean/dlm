@@ -1,6 +1,7 @@
 //! Dispatch of queued downloads with concurrency limits and pause/resume.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -204,7 +205,7 @@ impl DownloadJob {
             && let Ok(store) = self.store.lock()
         {
             match result {
-                Ok(()) => {
+                Ok(final_path) => {
                     let total = store
                         .get(id)
                         .map(|download| download.total_bytes)
@@ -213,6 +214,8 @@ impl DownloadJob {
                     if let Some(total) = total {
                         let _ = store.set_progress(id, total, Some(total));
                     }
+                    drop(store);
+                    run_hook(&download, &final_path);
                 }
                 Err(error) => {
                     let _ = store.set_status(id, Status::Error, Some(&error.to_string()));
@@ -226,7 +229,7 @@ impl DownloadJob {
         self.wake.notify_one();
     }
 
-    async fn transfer(&self, download: &Download) -> Result<(), TransferError> {
+    async fn transfer(&self, download: &Download) -> Result<PathBuf, TransferError> {
         let stored = self.lock_store()?.list_segments(download.id)?;
         let probe = http::probe(&self.client, &download.source).await?;
 
@@ -301,12 +304,55 @@ impl DownloadJob {
             on_progress,
         )
         .await?;
-        Ok(())
+        Ok(final_path)
     }
 
     fn lock_store(&self) -> Result<MutexGuard<'_, Store>, TransferError> {
         self.store.lock().map_err(|_| TransferError::LockPoisoned)
     }
+}
+
+/// Run a download's completion hook, detached, with the final file path.
+///
+/// Executable scripts run directly; anything else goes through `sh`. The
+/// child is reaped by a background task so it never becomes a zombie.
+fn run_hook(download: &Download, file: &Path) {
+    let Some(hook) = download.hook.as_deref() else {
+        return;
+    };
+    let hook = Path::new(hook);
+    let mut command = if is_executable(hook) {
+        tokio::process::Command::new(hook)
+    } else {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg(hook);
+        command
+    };
+    command
+        .arg(file)
+        .env("DLM_DOWNLOAD_ID", download.id.to_string())
+        .env("DLM_FILE", file)
+        .env("DLM_NAME", file.file_name().unwrap_or_default())
+        .env("DLM_DIR", &download.dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    match command.spawn() {
+        Ok(mut child) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        Err(error) => eprintln!("hook for #{} failed to start: {error}", download.id),
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 /// Move a `.part` file (and its metadata sidecar) to a new name.

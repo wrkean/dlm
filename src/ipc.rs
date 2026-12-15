@@ -16,6 +16,9 @@ pub enum Request {
         source: String,
         dir: Option<PathBuf>,
         name: Option<String>,
+        /// Script to run when the download completes.
+        #[serde(default)]
+        hook: Option<String>,
     },
     List,
     Status,

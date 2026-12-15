@@ -104,6 +104,9 @@ pub struct AddArgs {
     /// Display name (defaults to the last path segment)
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+    /// Script to run when the download completes (receives the file path)
+    #[arg(long, value_name = "SCRIPT")]
+    pub on_complete: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

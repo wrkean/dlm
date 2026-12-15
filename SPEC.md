@@ -47,6 +47,14 @@ v1 keymap (TUI):
 
 New TUI actions must ship with a keybinding and a row in the help overlay.
 
+## Completion Hooks
+
+`dlm add --on-complete <script>` attaches a script to a download. When the
+download completes, the daemon runs it once, detached, with the final file path
+as `$1` and `DLM_FILE`, `DLM_NAME`, `DLM_DIR`, and `DLM_DOWNLOAD_ID` in the
+environment. Executable scripts run directly; anything else runs through `sh`.
+The script runs as the daemon's user, so only attach trusted scripts.
+
 ## Tech Stack
 
 Single static Rust binary.
@@ -85,7 +93,7 @@ User-facing surface:
 
 ```
 dlm                              # TUI (default when no subcommand)
-dlm add <url|magnet> [--dir <path>] [--name <name>]
+dlm add <url|magnet> [--dir <path>] [--name <name>] [--on-complete <script>]
 dlm list [--json]                # queue order, status, progress
 dlm pause <id|all>
 dlm resume <id|all>
@@ -146,6 +154,7 @@ downloads(
   total_bytes INTEGER,
   done_bytes INTEGER NOT NULL DEFAULT 0,
   error TEXT,
+  hook TEXT,                  -- script run on completion
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
