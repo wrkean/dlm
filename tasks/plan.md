@@ -36,12 +36,12 @@ vertically: each phase leaves a usable, tested tool.
 
 - [x] Task 1: Scaffold the cargo project, dependencies, config loading, XDG paths
 - [x] Task 2: Core types and the SQLite store with queue ordering
-- [ ] Task 3: Daemon + IPC protocol + CLI skeleton (`add`, `list`, `status`)
+- [x] Task 3: Daemon + IPC protocol + CLI skeleton (`add`, `list`, `status`)
 
 ### Checkpoint: Foundation
 
-- [ ] `cargo test`, clippy clean
-- [ ] `dlm add <url>` enqueues, `dlm list` shows it, survives daemon restart
+- [x] `cargo test`, clippy clean
+- [x] `dlm add <url>` enqueues, `dlm list` shows it, survives daemon restart
 - [ ] Human review before Phase 2
 
 ### Phase 2: HTTP engine

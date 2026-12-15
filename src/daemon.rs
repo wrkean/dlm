@@ -1,1 +1,288 @@
 //! Background daemon that owns the queue, the store, and the engines.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+
+use crate::config::{Config, RuntimePaths};
+use crate::core::store::Store;
+use crate::core::types::{DownloadKind, NewDownload, Status};
+use crate::ipc::{self, DaemonStatus, Request, Response};
+
+/// Run the daemon in the foreground until shutdown.
+///
+/// Returns immediately (successfully) when another daemon already holds the
+/// lock, so racing auto-spawns are harmless.
+pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
+    if let Some(parent) = paths.socket.parent() {
+        std::fs::create_dir_all(parent).context("create data directory")?;
+    }
+    let Some(lock) = acquire_lock(&paths.lock)? else {
+        eprintln!("dlm daemon is already running");
+        return Ok(());
+    };
+
+    if paths.socket.exists() {
+        match UnixStream::connect(&paths.socket).await {
+            Ok(_) => anyhow::bail!("socket {} is already in use", paths.socket.display()),
+            Err(_) => {
+                std::fs::remove_file(&paths.socket)
+                    .with_context(|| format!("remove stale socket {}", paths.socket.display()))?;
+            }
+        }
+    }
+
+    let listener = UnixListener::bind(&paths.socket)
+        .with_context(|| format!("bind {}", paths.socket.display()))?;
+    let store = Arc::new(Mutex::new(
+        Store::open(&paths.database).context("open database")?,
+    ));
+    let config = Arc::new(config);
+    let shutdown = Arc::new(Notify::new());
+    let started = Instant::now();
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.context("accept connection")?;
+                tokio::spawn(handle_connection(
+                    stream,
+                    Arc::clone(&store),
+                    Arc::clone(&config),
+                    Arc::clone(&shutdown),
+                    started,
+                ));
+            }
+            () = shutdown.notified() => break,
+            result = tokio::signal::ctrl_c() => {
+                result.context("listen for Ctrl-C")?;
+                break;
+            }
+        }
+    }
+
+    drop(listener);
+    let _ = std::fs::remove_file(&paths.socket);
+    drop(lock);
+    Ok(())
+}
+
+/// Make sure a daemon is listening at `paths.socket`, spawning one if needed.
+pub async fn ensure_running(
+    paths: &RuntimePaths,
+    config_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    if ipc::is_running(&paths.socket).await {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("daemon");
+    if let Some(config) = config_path {
+        command.arg("--config").arg(config);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.spawn().context("spawn daemon")?;
+
+    for _ in 0..60 {
+        if ipc::is_running(&paths.socket).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("daemon did not start at {}", paths.socket.display())
+}
+
+/// Take an exclusive lock, or report that another daemon holds it.
+fn acquire_lock(path: &Path) -> anyhow::Result<Option<File>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("open lock file {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    store: Arc<Mutex<Store>>,
+    config: Arc<Config>,
+    shutdown: Arc<Notify>,
+    started: Instant,
+) {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let request = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                let response = Response::Error {
+                    message: format!("invalid request: {error}"),
+                };
+                if write_response(&mut writer, &response).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (response, stop) = dispatch(request, &store, &config, started);
+        if write_response(&mut writer, &response).await.is_err() {
+            break;
+        }
+        if stop {
+            shutdown.notify_one();
+            break;
+        }
+    }
+}
+
+fn dispatch(
+    request: Request,
+    store: &Mutex<Store>,
+    config: &Config,
+    started: Instant,
+) -> (Response, bool) {
+    match request {
+        Request::Add { source, dir, name } => (add(store, config, source, dir, name), false),
+        Request::List => (list(store), false),
+        Request::Status => (status(store, started), false),
+        Request::Shutdown => (Response::Ok, true),
+    }
+}
+
+fn add(
+    store: &Mutex<Store>,
+    config: &Config,
+    source: String,
+    dir: Option<PathBuf>,
+    name: Option<String>,
+) -> Response {
+    let name = name.unwrap_or_else(|| derive_name(&source));
+    let dir = dir.unwrap_or_else(|| config.download_dir.clone());
+    let kind = if source.starts_with("magnet:") || source.ends_with(".torrent") {
+        DownloadKind::Torrent
+    } else {
+        DownloadKind::Http
+    };
+    let new = NewDownload {
+        kind,
+        source,
+        name,
+        dir,
+    };
+
+    let Ok(store) = store.lock() else {
+        return Response::Error {
+            message: "store lock poisoned".to_owned(),
+        };
+    };
+    match store.add(&new) {
+        Ok(download) => Response::Added { download },
+        Err(error) => Response::Error {
+            message: error.to_string(),
+        },
+    }
+}
+
+fn list(store: &Mutex<Store>) -> Response {
+    let Ok(store) = store.lock() else {
+        return Response::Error {
+            message: "store lock poisoned".to_owned(),
+        };
+    };
+    match store.list() {
+        Ok(downloads) => Response::List { downloads },
+        Err(error) => Response::Error {
+            message: error.to_string(),
+        },
+    }
+}
+
+fn status(store: &Mutex<Store>, started: Instant) -> Response {
+    let Ok(store) = store.lock() else {
+        return Response::Error {
+            message: "store lock poisoned".to_owned(),
+        };
+    };
+    let downloads = match store.list() {
+        Ok(downloads) => downloads,
+        Err(error) => {
+            return Response::Error {
+                message: error.to_string(),
+            };
+        }
+    };
+    Response::Status {
+        status: DaemonStatus {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_secs: started.elapsed().as_secs(),
+            total_downloads: downloads.len(),
+            active_downloads: downloads
+                .iter()
+                .filter(|download| download.status == Status::Downloading)
+                .count(),
+        },
+    }
+}
+
+async fn write_response(writer: &mut OwnedWriteHalf, response: &Response) -> std::io::Result<()> {
+    let mut payload = serde_json::to_string(response).map_err(std::io::Error::other)?;
+    payload.push('\n');
+    writer.write_all(payload.as_bytes()).await?;
+    writer.flush().await
+}
+
+/// Best-effort display name from a URL, magnet, or torrent path.
+fn derive_name(source: &str) -> String {
+    if source.starts_with("magnet:") {
+        return "torrent".to_owned();
+    }
+    let path = source.split(['?', '#']).next().unwrap_or(source);
+    let candidate = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if candidate.is_empty() {
+        "download".to_owned()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_names_from_sources() {
+        assert_eq!(derive_name("https://example.com/file.zip"), "file.zip");
+        assert_eq!(
+            derive_name("https://example.com/file.zip?token=1"),
+            "file.zip"
+        );
+        assert_eq!(derive_name("https://example.com/dir/"), "dir");
+        assert_eq!(derive_name("magnet:?xt=urn:btih:abc"), "torrent");
+        assert_eq!(derive_name("file.torrent"), "file.torrent");
+    }
+}

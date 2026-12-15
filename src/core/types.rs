@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// How a download is fetched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DownloadKind {
     Http,
     Torrent,
@@ -31,7 +34,8 @@ impl std::str::FromStr for DownloadKind {
 }
 
 /// Lifecycle state of a download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Status {
     Queued,
     Downloading,
@@ -68,7 +72,7 @@ impl std::str::FromStr for Status {
 }
 
 /// A queued or finished download, as persisted in the store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
     pub id: i64,
     pub kind: DownloadKind,

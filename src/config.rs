@@ -139,14 +139,31 @@ pub fn data_dir() -> PathBuf {
     data_dir_from(xdg_dir("XDG_DATA_HOME"), &home_dir())
 }
 
-/// The SQLite database holding the queue.
-pub fn database_path() -> PathBuf {
-    data_dir().join("dlm.db")
+/// Files the daemon and its clients share at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePaths {
+    /// Unix socket used for IPC.
+    pub socket: PathBuf,
+    /// SQLite database holding the queue.
+    pub database: PathBuf,
+    /// Lock file ensuring a single daemon.
+    pub lock: PathBuf,
 }
 
-/// The daemon's Unix socket.
-pub fn socket_path() -> PathBuf {
-    data_dir().join("socket")
+impl RuntimePaths {
+    /// Paths under the XDG data directory.
+    pub fn from_env() -> Self {
+        Self::in_dir(&data_dir())
+    }
+
+    /// Paths under an explicit directory (tests, alternate profiles).
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            socket: dir.join("socket"),
+            database: dir.join("dlm.db"),
+            lock: dir.join("daemon.lock"),
+        }
+    }
 }
 
 /// The default download directory (`~/Downloads`).
