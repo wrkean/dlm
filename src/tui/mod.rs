@@ -127,6 +127,13 @@ impl App {
         self.clamp_selection();
     }
 
+    /// Apply a polled daemon snapshot.
+    pub fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.set_downloads(snapshot.downloads);
+        self.daemon = snapshot.daemon;
+        self.message = None;
+    }
+
     /// Handle one key press, returning an action for the event loop.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind != KeyEventKind::Press {
@@ -382,6 +389,10 @@ async fn event_loop(
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Polls run off the event loop: a busy daemon must never delay key handling.
+    let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut refresh_in_flight = false;
+
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
@@ -406,7 +417,23 @@ async fn event_loop(
                 Some(_) => {}
                 None => app.should_quit = true,
             },
-            _ = ticker.tick() => refresh(app, paths).await,
+            _ = ticker.tick(), if !refresh_in_flight => {
+                refresh_in_flight = true;
+                let paths = paths.clone();
+                let refresh_tx = refresh_tx.clone();
+                tokio::spawn(async move {
+                    let _ = refresh_tx.send(fetch_snapshot(&paths).await);
+                });
+            }
+            result = refresh_rx.recv() => {
+                refresh_in_flight = false;
+                if let Some(result) = result {
+                    match result {
+                        Ok(snapshot) => app.apply_snapshot(snapshot),
+                        Err(message) => app.message = Some(message),
+                    }
+                }
+            }
             result = tokio::signal::ctrl_c() => {
                 result?;
                 app.should_quit = true;
@@ -443,18 +470,31 @@ async fn execute(command: Command, paths: &RuntimePaths) {
     let _ = ipc::call(&paths.socket, &request).await;
 }
 
+/// One poll of the daemon's state.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub downloads: Vec<Download>,
+    pub daemon: Option<DaemonStatus>,
+}
+
+async fn fetch_snapshot(paths: &RuntimePaths) -> Result<Snapshot, String> {
+    let downloads = match ipc::call(&paths.socket, &Request::List).await {
+        Ok(Response::List { downloads }) => downloads,
+        Ok(Response::Error { message }) => return Err(message),
+        Ok(_) => return Err("unexpected list response".to_owned()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let daemon = match ipc::call(&paths.socket, &Request::Status).await {
+        Ok(Response::Status { status }) => Some(status),
+        _ => None,
+    };
+    Ok(Snapshot { downloads, daemon })
+}
+
 async fn refresh(app: &mut App, paths: &RuntimePaths) {
-    match ipc::call(&paths.socket, &Request::List).await {
-        Ok(Response::List { downloads }) => {
-            app.set_downloads(downloads);
-            app.message = None;
-        }
-        Ok(Response::Error { message }) => app.message = Some(message),
-        Ok(_) => {}
-        Err(error) => app.message = Some(error.to_string()),
-    }
-    if let Ok(Response::Status { status }) = ipc::call(&paths.socket, &Request::Status).await {
-        app.daemon = Some(status);
+    match fetch_snapshot(paths).await {
+        Ok(snapshot) => app.apply_snapshot(snapshot),
+        Err(message) => app.message = Some(message),
     }
 }
 
@@ -692,6 +732,24 @@ mod tests {
         let event = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert_eq!(app.handle_key(event), None);
         assert_eq!(app.mode, Mode::Add(String::new()));
+    }
+
+    #[test]
+    fn applies_a_snapshot() {
+        let mut app = App::new();
+        app.apply_snapshot(Snapshot {
+            downloads: vec![download(1, "a", Status::Queued)],
+            daemon: Some(DaemonStatus {
+                pid: 42,
+                version: "0.1.0".to_owned(),
+                uptime_secs: 1,
+                total_downloads: 1,
+                active_downloads: 0,
+            }),
+        });
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.daemon.as_ref().map(|status| status.pid), Some(42));
+        assert!(app.message.is_none());
     }
 
     #[test]
