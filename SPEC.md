@@ -40,6 +40,7 @@ v1 keymap (TUI):
 | `J` / `K` | move selected down / up in the queue |
 | `g` / `G` | move selected to top / bottom |
 | `Enter` | details pane for selected download |
+| `Ctrl-V` | read the clipboard and confirm adding it to the queue |
 | `/` | filter the queue |
 | `?` | help overlay with the full keymap |
 | `q` / `Ctrl-C` | quit the TUI (downloads keep running in the daemon) |

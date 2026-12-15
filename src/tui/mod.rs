@@ -25,6 +25,8 @@ pub enum Mode {
     Add(String),
     /// Typing a queue filter.
     Filter(String),
+    /// Confirming clipboard content before adding it.
+    ConfirmPaste(String),
     /// Waiting for y/x/n on a delete.
     ConfirmDelete,
     /// Help overlay is open.
@@ -34,11 +36,25 @@ pub enum Mode {
 /// A side effect the UI asks the event loop to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Add { source: String },
-    Pause { id: Option<i64> },
-    Resume { id: Option<i64> },
-    Move { id: i64, direction: Move },
-    Remove { id: i64, delete_files: bool },
+    Add {
+        source: String,
+    },
+    /// Read the clipboard and show a confirmation popup.
+    ReadClipboard,
+    Pause {
+        id: Option<i64>,
+    },
+    Resume {
+        id: Option<i64>,
+    },
+    Move {
+        id: i64,
+        direction: Move,
+    },
+    Remove {
+        id: i64,
+        delete_files: bool,
+    },
 }
 
 /// UI state. Mutations go through methods so behavior is testable without a
@@ -122,6 +138,7 @@ impl App {
             Mode::ConfirmDelete => self.confirm_delete_key(key),
             Mode::Add(buffer) => self.add_key(key, buffer),
             Mode::Filter(buffer) => self.filter_key(key, buffer),
+            Mode::ConfirmPaste(source) => self.paste_confirm_key(key, source),
         }
     }
 
@@ -134,6 +151,9 @@ impl App {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.should_quit = true;
                 None
+            }
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(Command::ReadClipboard)
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::Add(String::new());
@@ -183,7 +203,7 @@ impl App {
     }
 
     fn add_key(&mut self, key: KeyEvent, buffer: String) -> Option<Command> {
-        match edit(key.code, buffer) {
+        match edit(key.code, key.modifiers, buffer) {
             Edited::Pending(buffer) => {
                 self.mode = Mode::Add(buffer);
                 None
@@ -200,7 +220,7 @@ impl App {
     }
 
     fn filter_key(&mut self, key: KeyEvent, buffer: String) -> Option<Command> {
-        match edit(key.code, buffer) {
+        match edit(key.code, key.modifiers, buffer) {
             Edited::Pending(buffer) => {
                 self.filter = (!buffer.is_empty()).then(|| buffer.clone());
                 self.mode = Mode::Filter(buffer);
@@ -231,6 +251,23 @@ impl App {
                 id,
                 delete_files: true,
             }),
+            _ => None,
+        }
+    }
+
+    /// Offer clipboard content for adding, after a Ctrl-V read.
+    pub fn show_paste(&mut self, text: String) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            self.message = Some("clipboard is empty".to_owned());
+            return;
+        }
+        self.mode = Mode::ConfirmPaste(text);
+    }
+
+    fn paste_confirm_key(&mut self, key: KeyEvent, source: String) -> Option<Command> {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => Some(Command::Add { source }),
             _ => None,
         }
     }
@@ -284,7 +321,11 @@ enum Edited {
     Cancel,
 }
 
-fn edit(code: KeyCode, mut buffer: String) -> Edited {
+fn edit(code: KeyCode, modifiers: KeyModifiers, mut buffer: String) -> Edited {
+    // Ctrl chords are shortcuts, never literal text.
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        return Edited::Pending(buffer);
+    }
     match code {
         KeyCode::Enter => Edited::Submit(buffer),
         KeyCode::Esc => Edited::Cancel,
@@ -348,8 +389,18 @@ async fn event_loop(
             event = rx.recv() => match event {
                 Some(Event::Key(key)) => {
                     if let Some(command) = app.handle_key(key) {
-                        execute(command, paths).await;
-                        refresh(app, paths).await;
+                        if command == Command::ReadClipboard {
+                            match tokio::task::spawn_blocking(read_clipboard).await {
+                                Ok(Ok(text)) => app.show_paste(text),
+                                Ok(Err(message)) => app.message = Some(message),
+                                Err(error) => {
+                                    app.message = Some(format!("clipboard task failed: {error}"));
+                                }
+                            }
+                        } else {
+                            execute(command, paths).await;
+                            refresh(app, paths).await;
+                        }
                     }
                 }
                 Some(_) => {}
@@ -368,8 +419,17 @@ async fn event_loop(
     }
 }
 
+/// Read the latest clipboard text (blocking; call from a blocking task).
+fn read_clipboard() -> Result<String, String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .map_err(|error| format!("clipboard: {error}"))
+}
+
 async fn execute(command: Command, paths: &RuntimePaths) {
     let request = match command {
+        // Handled by the event loop, which reads the clipboard off-thread.
+        Command::ReadClipboard => return,
         Command::Add { source } => Request::Add {
             source,
             dir: None,
@@ -585,6 +645,53 @@ mod tests {
         app.handle_key(key(KeyCode::Char('d')));
         assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn ctrl_v_asks_for_the_clipboard() {
+        let mut app = App::new();
+        let event = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(app.handle_key(event), Some(Command::ReadClipboard));
+    }
+
+    #[test]
+    fn pasted_clipboard_content_needs_confirmation() {
+        let mut app = App::new();
+        app.show_paste("  https://example.com/file.bin \n".to_owned());
+        assert_eq!(
+            app.mode,
+            Mode::ConfirmPaste("https://example.com/file.bin".to_owned())
+        );
+
+        let event = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(event),
+            Some(Command::Add {
+                source: "https://example.com/file.bin".to_owned()
+            })
+        );
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.show_paste("https://example.com/other.bin".to_owned());
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn empty_clipboard_shows_a_message() {
+        let mut app = App::new();
+        app.show_paste("   \n".to_owned());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.message.as_deref(), Some("clipboard is empty"));
+    }
+
+    #[test]
+    fn ctrl_v_does_not_type_v_into_input_buffers() {
+        let mut app = App::new();
+        app.handle_key(key(KeyCode::Char('a')));
+        let event = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(app.handle_key(event), None);
+        assert_eq!(app.mode, Mode::Add(String::new()));
     }
 
     #[test]

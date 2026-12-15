@@ -26,8 +26,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_footer(frame, app, chunks[2]);
 
-    if app.mode == Mode::Help {
-        draw_help(frame, frame.area());
+    match &app.mode {
+        Mode::Help => draw_help(frame, frame.area()),
+        Mode::ConfirmPaste(content) => draw_paste_confirm(frame, content, frame.area()),
+        _ => {}
     }
 }
 
@@ -144,6 +146,9 @@ fn footer_text(app: &App) -> String {
         }
         Mode::Add(buffer) => format!("add: {buffer}_    Enter: add · Esc: cancel"),
         Mode::Filter(buffer) => format!("filter: {buffer}_    Enter: apply · Esc: clear"),
+        Mode::ConfirmPaste(_) => {
+            "add clipboard content to the queue?  Enter/y: add · n/Esc: cancel".to_owned()
+        }
         Mode::ConfirmDelete => {
             "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
                 .to_owned()
@@ -157,6 +162,19 @@ fn footer_text(app: &App) -> String {
     }
 }
 
+fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
+    let popup = centered(area, 70, 8);
+    frame.render_widget(Clear, popup);
+    let paragraph = Paragraph::new(content.to_owned())
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Add to queue?"),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
+}
+
 fn draw_help(frame: &mut Frame, area: Rect) {
     let popup = centered(area, 46, 12);
     frame.render_widget(Clear, popup);
@@ -168,6 +186,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         "g / G   move to top / bottom",
         "j / k   select next / previous",
         "Enter   toggle details",
+        "Ctrl-V  add from clipboard",
         "/       filter",
         "?       close help",
         "q       quit",
