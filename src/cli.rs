@@ -107,6 +107,14 @@ pub struct AddArgs {
     /// Script to run when the download completes (receives the file path)
     #[arg(long, value_name = "SCRIPT")]
     pub on_complete: Option<PathBuf>,
+    /// Write the download to PATH; "-" streams it to stdout as it arrives
+    #[arg(
+        short = 'o',
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["dir", "name"]
+    )]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

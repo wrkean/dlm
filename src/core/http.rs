@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::StatusCode;
 use reqwest::header::{self, HeaderMap};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
 use crate::core::types::Segment;
@@ -387,6 +387,33 @@ pub async fn download(
     tokio::fs::rename(part_path, final_path).await?;
     let _ = tokio::fs::remove_file(meta_path(part_path)).await;
     Ok(())
+}
+
+/// Stream the body of `url` into `out` as chunks arrive, for piping.
+///
+/// Unlike [`download`] this keeps no state: no segments, no resume, no file.
+/// Returns the number of bytes written.
+pub async fn stream<W: AsyncWrite + Unpin>(
+    client: &reqwest::Client,
+    url: &str,
+    out: &mut W,
+) -> Result<u64, HttpError> {
+    let mut response = client.get(url).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(HttpError::Status {
+            status,
+            url: url.to_owned(),
+        });
+    }
+
+    let mut written = 0u64;
+    while let Some(chunk) = response.chunk().await? {
+        out.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+    }
+    out.flush().await?;
+    Ok(written)
 }
 
 async fn download_segment(

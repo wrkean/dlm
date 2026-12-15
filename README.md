@@ -25,7 +25,7 @@ a subcommand:
 
 ```
 dlm                                   # TUI
-dlm add <url|magnet> [--dir <path>] [--name <name>] [--on-complete <script>]
+dlm add <url|magnet> [--dir <path>] [--name <name>] [--on-complete <script>] [-o <path|->]
 dlm list [--json]
 dlm status [--json]
 dlm pause <id|all>
@@ -38,6 +38,12 @@ dlm daemon                            # run the daemon in the foreground
 Client commands start the daemon automatically when it is not running.
 `--json` output is stable and meant for scripting. A global `--config <path>`
 selects an alternative configuration file.
+
+`dlm add -o -` streams the body to stdout while it downloads, like
+`wget -O -`, so you can pipe it (`dlm add -o - <url> | tar xz`). It runs in the
+CLI process without the queue (no resume) and supports HTTP(S) sources only.
+`-o <path>` writes to that exact file through the queue instead. The TUI has no
+equivalent; this is a CLI-only feature.
 
 ### TUI keys
 

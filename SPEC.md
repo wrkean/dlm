@@ -98,6 +98,7 @@ User-facing surface:
 ```
 dlm                              # TUI (default when no subcommand)
 dlm add <url|magnet> [--dir <path>] [--name <name>] [--on-complete <script>]
+        [--output <path|->]     # "-" streams the body to stdout (CLI only)
 dlm list [--json]                # queue order, status, progress
 dlm pause <id|all>
 dlm resume <id|all>
@@ -109,6 +110,12 @@ dlm daemon                       # run engine in foreground (auto-spawned otherw
 
 Exit codes: `0` success, `1` runtime error, `2` usage error (clap default).
 `--json` output is stable machine-readable JSON so the CLI composes in scripts.
+
+`dlm add --output -` streams the response body to stdout as it arrives (like
+`wget -O -`), for piping into another program. This path runs in the CLI
+process and bypasses the queue, so it has no resume and is HTTP(S) only; the
+TUI never offers it. `--output <path>` is the file equivalent and enqueues the
+download with that destination.
 
 ## Project Structure
 

@@ -278,6 +278,42 @@ async fn rejects_a_server_that_ignores_ranges_for_segments() {
     assert!(matches!(error, HttpError::RangeNotHonored { .. }));
 }
 
+// --- streaming -----------------------------------------------------------
+
+#[tokio::test]
+async fn streams_the_body_into_the_writer() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+    let mut out = Vec::new();
+
+    let written = http::stream(&client, &format!("{base}/file"), &mut out)
+        .await
+        .expect("stream");
+
+    assert_eq!(written, DATA.len() as u64);
+    assert_eq!(out, DATA);
+}
+
+#[tokio::test]
+async fn stream_follows_redirects_and_reports_http_errors() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+
+    let mut out = Vec::new();
+    http::stream(&client, &format!("{base}/redirect"), &mut out)
+        .await
+        .expect("redirect");
+    assert_eq!(out, DATA);
+
+    let error = http::stream(&client, &format!("{base}/missing"), &mut Vec::new())
+        .await
+        .expect_err("404 must be an error");
+    match error {
+        HttpError::Status { status, .. } => assert_eq!(status, StatusCode::NOT_FOUND),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
 // --- resume --------------------------------------------------------------
 
 #[tokio::test]
