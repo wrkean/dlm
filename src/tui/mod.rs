@@ -431,7 +431,11 @@ impl App {
                 self.mode = Mode::ConfirmHook(source);
                 None
             }
-            _ => None,
+            KeyCode::Esc => None,
+            _ => {
+                self.mode = Mode::ConfirmPaste(source);
+                None
+            }
         }
     }
 
@@ -441,7 +445,9 @@ impl App {
         match key.code {
             KeyCode::Char('y') => Some(Command::EditNewHook { source }),
             KeyCode::Char('l') => Some(Command::OpenHookPicker { source }),
-            KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add { source, hook: None }),
+            KeyCode::Enter | KeyCode::Char('n') | KeyCode::Esc => {
+                Some(Command::Add { source, hook: None })
+            }
             _ => {
                 self.mode = Mode::ConfirmHook(source);
                 None
@@ -483,10 +489,19 @@ impl App {
                 };
                 None
             }
-            KeyCode::Enter => entries.get(selected).map(|path| Command::Add {
-                source,
-                hook: Some(path.to_string_lossy().into_owned()),
-            }),
+            KeyCode::Enter => match entries.get(selected) {
+                Some(path) => Some(Command::Add {
+                    source,
+                    hook: Some(path.to_string_lossy().into_owned()),
+                }),
+                None => {
+                    self.mode = Mode::NameHook {
+                        source,
+                        name: String::new(),
+                    };
+                    None
+                }
+            },
             KeyCode::Char('n') => {
                 self.mode = Mode::NameHook {
                     source,
@@ -542,7 +557,7 @@ impl App {
                 };
                 None
             }
-            KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add {
+            KeyCode::Enter | KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add {
                 source,
                 hook: Some(script.to_string_lossy().into_owned()),
             }),
@@ -1676,6 +1691,51 @@ mod tests {
         assert_eq!(app.selected, 1);
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.selected, 1, "the default binding was replaced");
+    }
+
+    #[test]
+    fn enter_takes_the_default_in_dialogs() {
+        // Hook dialog: Enter downloads without a hook.
+        let mut app = App::new();
+        app.mode = Mode::ConfirmHook("u".to_owned());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Command::Add {
+                source: "u".to_owned(),
+                hook: None
+            })
+        );
+
+        // Picker with no saved hooks: Enter starts a new one.
+        let mut app = App::new();
+        app.open_hook_picker("u".to_owned(), Vec::new());
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+        assert!(matches!(app.mode, Mode::NameHook { .. }));
+
+        // Save prompt: Enter uses the hook once.
+        let script = PathBuf::from("/hooks/a.sh");
+        let mut app = App::new();
+        app.mode = Mode::SaveHookPrompt {
+            source: "u".to_owned(),
+            script: script.clone(),
+        };
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Command::Add {
+                source: "u".to_owned(),
+                hook: Some(script.to_string_lossy().into_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn paste_dialog_stays_open_on_unknown_keys() {
+        let mut app = App::new();
+        app.mode = Mode::ConfirmPaste("u".to_owned());
+        assert_eq!(app.handle_key(key(KeyCode::Char('z'))), None);
+        assert_eq!(app.mode, Mode::ConfirmPaste("u".to_owned()));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]

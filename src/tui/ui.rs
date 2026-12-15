@@ -31,13 +31,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     match &app.mode {
         Mode::Help => draw_help(frame, frame.area()),
-        Mode::ConfirmPaste(content) => draw_paste_confirm(frame, content, frame.area()),
-        Mode::ConfirmHook(source) => draw_hook_confirm(frame, source, frame.area()),
+        Mode::ConfirmPaste(content) => draw_paste_confirm(frame, content, &app.theme, frame.area()),
+        Mode::ConfirmHook(source) => draw_hook_confirm(frame, source, &app.theme, frame.area()),
         Mode::HookPicker {
             entries, selected, ..
         } => draw_hook_picker(frame, entries, *selected, frame.area()),
         Mode::NameHook { name, .. } => draw_name_hook(frame, name, frame.area()),
-        Mode::SaveHookPrompt { script, .. } => draw_save_hook(frame, script, frame.area()),
+        Mode::SaveHookPrompt { script, .. } => {
+            draw_save_hook(frame, script, &app.theme, frame.area())
+        }
         Mode::NameNewHook { name, .. } => draw_name_hook(frame, name, frame.area()),
         _ => {}
     }
@@ -148,51 +150,94 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(footer_text(app)), area);
 }
 
-fn footer_text(app: &App) -> String {
-    let hints = match &app.mode {
-        Mode::Normal => {
-            "a add · p pause/resume · d delete · h hook · J/K, g/G reorder · / filter · ? help · q quit"
-                .to_owned()
-        }
-        Mode::Add(buffer) => format!("add: {buffer}_    Enter: add · Esc: cancel"),
-        Mode::Filter(buffer) => format!("filter: {buffer}_    Enter: apply · Esc: clear"),
-        Mode::ConfirmPaste(_) => {
-            "add clipboard content to the queue?  Enter/y: add · n/Esc: cancel".to_owned()
-        }
-        Mode::ConfirmHook(_) => {
-            "attach a completion hook?  y: edit script · l: saved hooks · n/Esc: download without"
-                .to_owned()
-        }
-        Mode::HookPicker { .. } => {
-            "j/k: choose · Enter: use hook · n: new saved hook · Esc: back".to_owned()
-        }
-        Mode::NameHook { name, .. } => {
-            format!("save hook as: {name}_    Enter: save · Esc: cancel")
-        }
-        Mode::SaveHookPrompt { .. } => {
-            "save this hook for reuse?  y: name it · n/Esc: use once".to_owned()
-        }
-        Mode::NameNewHook { name, .. } => {
-            format!("save hook as: {name}_    Enter: save · Esc: back")
-        }
-        Mode::ConfirmDelete => {
-            "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
-                .to_owned()
-        }
-        Mode::Help => "any key: close help".to_owned(),
-    };
-    match (&app.message, &app.daemon) {
-        (Some(message), _) => format!("{hints}    {message}"),
-        (None, Some(status)) => format!("{hints}    daemon {}", status.pid),
-        _ => hints,
-    }
+fn default_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD)
 }
 
-fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
+fn footer_text(app: &App) -> Line<'static> {
+    let default = default_style(&app.theme);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    match &app.mode {
+        Mode::Normal => spans.push(Span::raw(
+            "a add · p pause/resume · d delete · h hook · J/K, g/G reorder · / filter · ? help · q quit",
+        )),
+        Mode::Add(buffer) => {
+            spans.push(Span::raw(format!("add: {buffer}_    ")));
+            spans.push(Span::styled("Enter: add", default));
+            spans.push(Span::raw(" · Esc: cancel"));
+        }
+        Mode::Filter(buffer) => {
+            spans.push(Span::raw(format!("filter: {buffer}_    ")));
+            spans.push(Span::styled("Enter: apply", default));
+            spans.push(Span::raw(" · Esc: clear"));
+        }
+        Mode::ConfirmPaste(_) => {
+            spans.push(Span::styled("Enter / y: add", default));
+            spans.push(Span::raw(" · Esc: cancel"));
+        }
+        Mode::ConfirmHook(_) => {
+            spans.push(Span::raw("attach a completion hook?  "));
+            spans.push(Span::styled("Enter / n / Esc: download without", default));
+            spans.push(Span::raw(" · y: new script · l: load saved"));
+        }
+        Mode::HookPicker { entries, .. } => {
+            spans.push(Span::raw("j/k: choose · "));
+            if entries.is_empty() {
+                spans.push(Span::styled("Enter / n: new hook", default));
+            } else {
+                spans.push(Span::styled("Enter: use hook", default));
+                spans.push(Span::raw(" · n: new saved hook"));
+            }
+            spans.push(Span::raw(" · Esc: back"));
+        }
+        Mode::NameHook { name, .. } => {
+            spans.push(Span::raw(format!("save hook as: {name}_    ")));
+            spans.push(Span::styled("Enter: save", default));
+            spans.push(Span::raw(" · Esc: cancel"));
+        }
+        Mode::NameNewHook { name, .. } => {
+            spans.push(Span::raw(format!("save hook as: {name}_    ")));
+            spans.push(Span::styled("Enter: save", default));
+            spans.push(Span::raw(" · Esc: back"));
+        }
+        Mode::SaveHookPrompt { .. } => {
+            spans.push(Span::raw("save this hook for reuse?  "));
+            spans.push(Span::styled("Enter / n / Esc: use once", default));
+            spans.push(Span::raw(" · y: name it"));
+        }
+        Mode::ConfirmDelete => {
+            spans.push(Span::raw("delete selected?  "));
+            spans.push(Span::styled("Enter / n / Esc: cancel", default));
+            spans.push(Span::raw(
+                " · y: remove from queue · x: remove and delete files",
+            ));
+        }
+        Mode::Help => spans.push(Span::raw("any key: close help")),
+    }
+    if let Some(message) = &app.message {
+        spans.push(Span::raw(format!("    {message}")));
+    } else if let Some(status) = &app.daemon {
+        spans.push(Span::raw(format!("    daemon {}", status.pid)));
+    }
+    Line::from(spans)
+}
+
+fn draw_paste_confirm(frame: &mut Frame, content: &str, theme: &Theme, area: Rect) {
     let popup = centered(area, 70, 8);
     frame.render_widget(Clear, popup);
     let width = popup.width.saturating_sub(2) as usize;
-    let paragraph = Paragraph::new(ellipsize(content, width))
+    let text = vec![
+        Line::from(ellipsize(content, width)),
+        Line::from(""),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Enter / y: add", default_style(theme)),
+            Span::raw("   Esc: cancel"),
+        ]),
+    ];
+    let paragraph = Paragraph::new(text)
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -202,14 +247,20 @@ fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
     frame.render_widget(paragraph, popup);
 }
 
-fn draw_hook_confirm(frame: &mut Frame, source: &str, area: Rect) {
+fn draw_hook_confirm(frame: &mut Frame, source: &str, theme: &Theme, area: Rect) {
     let popup = centered(area, 70, 8);
     frame.render_widget(Clear, popup);
     let width = popup.width.saturating_sub(2) as usize;
-    let text = format!(
-        "{}\n\nAttach a completion hook?\n\ny: new script   l: load saved hook   n / Esc: download without",
-        ellipsize(source, width)
-    );
+    let text = vec![
+        Line::from(ellipsize(source, width)),
+        Line::from(""),
+        Line::from("Attach a completion hook?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Enter / n / Esc: download without", default_style(theme)),
+            Span::raw("   y: new script   l: load saved"),
+        ]),
+    ];
     let paragraph = Paragraph::new(text)
         .block(Block::default().borders(Borders::ALL).title("Add hook"))
         .wrap(Wrap { trim: true });
@@ -246,14 +297,20 @@ fn draw_hook_picker(frame: &mut Frame, entries: &[PathBuf], selected: usize, are
     frame.render_stateful_widget(list, popup, &mut state);
 }
 
-fn draw_save_hook(frame: &mut Frame, script: &Path, area: Rect) {
+fn draw_save_hook(frame: &mut Frame, script: &Path, theme: &Theme, area: Rect) {
     let popup = centered(area, 70, 8);
     frame.render_widget(Clear, popup);
     let width = popup.width.saturating_sub(2) as usize;
-    let text = format!(
-        "{}\n\nSave this hook for reuse?\n\ny: name it   n / Esc: use once",
-        ellipsize(&script.display().to_string(), width)
-    );
+    let text = vec![
+        Line::from(ellipsize(&script.display().to_string(), width)),
+        Line::from(""),
+        Line::from("Save this hook for reuse?"),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Enter / n / Esc: use once", default_style(theme)),
+            Span::raw("   y: name it"),
+        ]),
+    ];
     let paragraph = Paragraph::new(text)
         .block(Block::default().borders(Borders::ALL).title("Hook written"))
         .wrap(Wrap { trim: true });
