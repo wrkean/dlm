@@ -1,7 +1,7 @@
 //! Rendering for the TUI. Every function here is pure: no I/O, no terminal
 //! access, so app state stays testable without a terminal.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -36,6 +36,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
             entries, selected, ..
         } => draw_hook_picker(frame, entries, *selected, frame.area()),
         Mode::NameHook { name, .. } => draw_name_hook(frame, name, frame.area()),
+        Mode::SaveHookPrompt { script, .. } => draw_save_hook(frame, script, frame.area()),
+        Mode::NameNewHook { name, .. } => draw_name_hook(frame, name, frame.area()),
         _ => {}
     }
 }
@@ -170,6 +172,12 @@ fn footer_text(app: &App) -> String {
         Mode::NameHook { name, .. } => {
             format!("save hook as: {name}_    Enter: save · Esc: cancel")
         }
+        Mode::SaveHookPrompt { .. } => {
+            "save this hook for reuse?  y: name it · n/Esc: use once".to_owned()
+        }
+        Mode::NameNewHook { name, .. } => {
+            format!("save hook as: {name}_    Enter: save · Esc: back")
+        }
         Mode::ConfirmDelete => {
             "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
                 .to_owned()
@@ -239,6 +247,20 @@ fn draw_hook_picker(frame: &mut Frame, entries: &[PathBuf], selected: usize, are
         state.select(Some(selected));
     }
     frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn draw_save_hook(frame: &mut Frame, script: &Path, area: Rect) {
+    let popup = centered(area, 70, 8);
+    frame.render_widget(Clear, popup);
+    let width = popup.width.saturating_sub(2) as usize;
+    let text = format!(
+        "{}\n\nSave this hook for reuse?\n\ny: name it   n / Esc: use once",
+        ellipsize(&script.display().to_string(), width)
+    );
+    let paragraph = Paragraph::new(text)
+        .block(Block::default().borders(Borders::ALL).title("Hook written"))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
 }
 
 fn draw_name_hook(frame: &mut Frame, name: &str, area: Rect) {

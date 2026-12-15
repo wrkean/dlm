@@ -43,6 +43,17 @@ pub enum Mode {
         source: String,
         name: String,
     },
+    /// Offering to save a freshly written hook.
+    SaveHookPrompt {
+        source: String,
+        script: PathBuf,
+    },
+    /// Naming a freshly written hook.
+    NameNewHook {
+        source: String,
+        script: PathBuf,
+        name: String,
+    },
     /// Waiting for y/x/n on a delete.
     ConfirmDelete,
     /// Help overlay is open.
@@ -67,6 +78,12 @@ pub enum Command {
     /// Create a named, reusable hook in the saved-hooks directory.
     EditSavedHook {
         source: String,
+        name: String,
+    },
+    /// Save a written hook under a name, then add the download.
+    SaveHookAndAdd {
+        source: String,
+        script: PathBuf,
         name: String,
     },
     /// Read the clipboard and show a confirmation popup.
@@ -242,6 +259,12 @@ impl App {
                 selected,
             } => self.hook_picker_key(key, source, entries, selected),
             Mode::NameHook { source, name } => self.name_hook_key(key, source, name),
+            Mode::SaveHookPrompt { source, script } => self.save_hook_key(key, source, script),
+            Mode::NameNewHook {
+                source,
+                script,
+                name,
+            } => self.name_new_hook_key(key, source, script, name),
         }
     }
 
@@ -487,6 +510,67 @@ impl App {
         }
     }
 
+    /// After writing a new hook: name it for reuse, or use it once.
+    fn save_hook_key(&mut self, key: KeyEvent, source: String, script: PathBuf) -> Option<Command> {
+        match key.code {
+            KeyCode::Char('y') => {
+                self.mode = Mode::NameNewHook {
+                    source,
+                    script,
+                    name: String::new(),
+                };
+                None
+            }
+            KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add {
+                source,
+                hook: Some(script.to_string_lossy().into_owned()),
+            }),
+            _ => {
+                self.mode = Mode::SaveHookPrompt { source, script };
+                None
+            }
+        }
+    }
+
+    fn name_new_hook_key(
+        &mut self,
+        key: KeyEvent,
+        source: String,
+        script: PathBuf,
+        name: String,
+    ) -> Option<Command> {
+        match edit(key.code, key.modifiers, name) {
+            Edited::Pending(name) => {
+                self.mode = Mode::NameNewHook {
+                    source,
+                    script,
+                    name,
+                };
+                None
+            }
+            Edited::Cancel => {
+                self.mode = Mode::SaveHookPrompt { source, script };
+                None
+            }
+            Edited::Submit(name) => {
+                if name.trim().is_empty() {
+                    self.mode = Mode::NameNewHook {
+                        source,
+                        script,
+                        name,
+                    };
+                    None
+                } else {
+                    Some(Command::SaveHookAndAdd {
+                        source,
+                        script,
+                        name,
+                    })
+                }
+            }
+        }
+    }
+
     fn toggle_pause(&mut self) -> Option<Command> {
         let download = self.selected_download()?;
         match download.status {
@@ -628,14 +712,49 @@ async fn event_loop(
                                 refresh(app, paths).await;
                             }
                             Command::EditNewHook { source } => {
-                                let hook = match edit_pending_hook(terminal, paths).await {
-                                    Ok(hook) => hook,
+                                match edit_pending_hook(terminal, paths).await {
+                                    Ok(Some(script)) => {
+                                        app.mode = Mode::SaveHookPrompt { source, script };
+                                    }
+                                    Ok(None) => {
+                                        app.message = Some("hook has no commands".to_owned());
+                                        app.mode = Mode::ConfirmHook(source);
+                                    }
                                     Err(message) => {
                                         app.message = Some(message);
-                                        None
+                                        app.mode = Mode::ConfirmHook(source);
+                                    }
+                                }
+                                refresh(app, paths).await;
+                            }
+                            Command::SaveHookAndAdd { source, script, name } => {
+                                let saved = saved_hook_path(paths, &name);
+                                let created = match saved.parent() {
+                                    Some(parent) => tokio::fs::create_dir_all(parent).await,
+                                    None => Ok(()),
+                                };
+                                let copied = match created {
+                                    Ok(()) => tokio::fs::copy(&script, &saved).await,
+                                    Err(error) => Err(error),
+                                };
+                                let hook = match copied {
+                                    Ok(_) => {
+                                        let _ = tokio::fs::remove_file(&script).await;
+                                        saved
+                                    }
+                                    Err(error) => {
+                                        app.message = Some(format!("save hook: {error}"));
+                                        script
                                     }
                                 };
-                                execute(Command::Add { source, hook }, paths).await;
+                                execute(
+                                    Command::Add {
+                                        source,
+                                        hook: Some(hook.to_string_lossy().into_owned()),
+                                    },
+                                    paths,
+                                )
+                                .await;
                                 refresh(app, paths).await;
                             }
                             Command::OpenHookPicker { source } => {
@@ -711,7 +830,8 @@ async fn execute(command: Command, paths: &RuntimePaths) {
         Command::EditHook { .. }
         | Command::EditNewHook { .. }
         | Command::OpenHookPicker { .. }
-        | Command::EditSavedHook { .. } => {
+        | Command::EditSavedHook { .. }
+        | Command::SaveHookAndAdd { .. } => {
             return;
         }
         Command::Add { source, hook } => Request::Add {
@@ -913,7 +1033,7 @@ async fn edit_saved_hook(
 async fn edit_pending_hook(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     paths: &RuntimePaths,
-) -> Result<Option<String>, String> {
+) -> Result<Option<PathBuf>, String> {
     let dir = paths.hooks_dir();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -936,7 +1056,7 @@ async fn edit_pending_hook(
         let _ = tokio::fs::remove_file(&file).await;
         return Ok(None);
     }
-    Ok(Some(file.to_string_lossy().into_owned()))
+    Ok(Some(file))
 }
 
 /// One poll of the daemon's state.
@@ -1445,6 +1565,59 @@ mod tests {
             saved_hook_path(&paths, "already.sh"),
             Path::new("/tmp/dlm-test/hooks/saved/already.sh")
         );
+    }
+
+    #[test]
+    fn a_written_hook_can_be_named_or_used_once() {
+        let script = PathBuf::from("/hooks/hook-1.sh");
+        let mut app = App::new();
+        app.mode = Mode::SaveHookPrompt {
+            source: "u".to_owned(),
+            script: script.clone(),
+        };
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, Mode::NameNewHook { .. }));
+
+        for character in "nightly".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Command::SaveHookAndAdd {
+                source: "u".to_owned(),
+                script: script.clone(),
+                name: "nightly".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_written_hook_can_skip_naming() {
+        let script = PathBuf::from("/hooks/hook-1.sh");
+        let mut app = App::new();
+        app.mode = Mode::SaveHookPrompt {
+            source: "u".to_owned(),
+            script: script.clone(),
+        };
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('n'))),
+            Some(Command::Add {
+                source: "u".to_owned(),
+                hook: Some(script.to_string_lossy().into_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn naming_a_written_hook_can_go_back() {
+        let mut app = App::new();
+        app.mode = Mode::NameNewHook {
+            source: "u".to_owned(),
+            script: PathBuf::from("/hooks/a.sh"),
+            name: "x".to_owned(),
+        };
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::SaveHookPrompt { .. }));
     }
 
     #[test]
