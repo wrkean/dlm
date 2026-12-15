@@ -55,6 +55,10 @@ as `$1` and `DLM_FILE`, `DLM_NAME`, `DLM_DIR`, and `DLM_DOWNLOAD_ID` in the
 environment. Executable scripts run directly; anything else runs through `sh`.
 The script runs as the daemon's user, so only attach trusted scripts.
 
+The editor used to write hooks (`$EDITOR`, default `nano`) must block until the
+file is closed. Terminal editors do; GUI editors usually need a wait flag such
+as `code -w` or `subl -w`.
+
 ## Tech Stack
 
 Single static Rust binary.
