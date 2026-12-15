@@ -25,7 +25,7 @@ impl Default for Theme {
             paused: Color::Yellow,
             completed: Color::Green,
             error: Color::Red,
-            accent: Color::White,
+            accent: Color::Green,
         }
     }
 }
@@ -131,6 +131,11 @@ mod tests {
             ..config::Theme::default()
         };
         assert_eq!(Theme::from_config(&config).error, Color::Red);
+    }
+
+    #[test]
+    fn default_theme_uses_a_green_accent() {
+        assert_eq!(Theme::default().accent, Color::Green);
     }
 
     #[test]

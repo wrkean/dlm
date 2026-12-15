@@ -177,6 +177,7 @@ seed = {seed}
 
 # TUI colors: terminal color names or #rrggbb.
 # [theme]
+# accent = \"green\"
 # downloading = \"cyan\"
 # error = \"red\"
 
