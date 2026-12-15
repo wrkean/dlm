@@ -104,6 +104,7 @@ Cargo.toml
 SPEC.md                       → this document, source of truth
 AGENTS.md                     → agent working instructions
 src/main.rs                   → entrypoint: clap dispatch, TUI vs subcommand
+src/lib.rs                    → library root exporting the modules (enables integration tests)
 src/cli.rs                    → clap command definitions
 src/config.rs                 → TOML config loading and defaults
 src/ipc.rs                    → Unix socket protocol: client + server

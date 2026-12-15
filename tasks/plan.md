@@ -34,8 +34,8 @@ vertically: each phase leaves a usable, tested tool.
 
 ### Phase 1: Foundation (walking skeleton)
 
-- [ ] Task 1: Scaffold the cargo project, dependencies, config loading, XDG paths
-- [ ] Task 2: Core types and the SQLite store with queue ordering
+- [x] Task 1: Scaffold the cargo project, dependencies, config loading, XDG paths
+- [x] Task 2: Core types and the SQLite store with queue ordering
 - [ ] Task 3: Daemon + IPC protocol + CLI skeleton (`add`, `list`, `status`)
 
 ### Checkpoint: Foundation
