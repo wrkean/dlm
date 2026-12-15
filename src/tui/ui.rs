@@ -37,7 +37,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let visible = app.visible();
     let items: Vec<ListItem> = visible
         .iter()
-        .map(|download| ListItem::new(row(download)))
+        .map(|download| ListItem::new(row(download, app.speed(download.id))))
         .collect();
     let title = match &app.filter {
         Some(filter) => format!("Downloads ({}) [filter: {filter}]", app.downloads.len()),
@@ -55,7 +55,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn row(download: &Download) -> Line<'static> {
+fn row(download: &Download, speed: Option<f64>) -> Line<'static> {
     let progress = match download.total_bytes {
         Some(total) if total > 0 => {
             format!(
@@ -66,6 +66,7 @@ fn row(download: &Download) -> Line<'static> {
         Some(_) => "100.0%".to_owned(),
         None => format_bytes(download.done_bytes),
     };
+    let speed = speed.map_or_else(|| "-".to_owned(), format_rate);
     Line::from(vec![
         Span::styled(
             format!("{} #{:<3}", status_icon(download.status), download.id),
@@ -75,7 +76,7 @@ fn row(download: &Download) -> Line<'static> {
             format!(" {:<12}", download.status.as_str()),
             Style::default().fg(status_color(download.status)),
         ),
-        Span::raw(format!(" {progress:>8}  ")),
+        Span::raw(format!(" {progress:>8} {speed:>11}  ")),
         Span::raw(download.name.clone()),
     ])
 }
@@ -127,6 +128,9 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
             format!("error: {error}"),
             Style::default().fg(Color::Red),
         )));
+    }
+    if let Some(speed) = app.speed(download.id) {
+        lines.push(Line::from(format!("speed:  {}", format_rate(speed))));
     }
     frame.render_widget(
         Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
@@ -224,9 +228,37 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Human-readable transfer rate.
+pub fn format_rate(bytes_per_second: f64) -> String {
+    if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
+        return "-".to_owned();
+    }
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes_per_second;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} B/s")
+    } else {
+        format!("{value:.1} {}/s", UNITS[unit])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_transfer_rates() {
+        assert_eq!(format_rate(0.0), "-");
+        assert_eq!(format_rate(-1.0), "-");
+        assert_eq!(format_rate(512.0), "512 B/s");
+        assert_eq!(format_rate(1024.0), "1.0 KiB/s");
+        assert_eq!(format_rate(1.5 * 1024.0 * 1024.0), "1.5 MiB/s");
+    }
 
     #[test]
     fn formats_byte_counts() {

@@ -1,6 +1,7 @@
 //! Terminal user interface: state, key mapping, and the event loop.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -71,6 +72,8 @@ pub struct App {
     pub filter: Option<String>,
     /// Whether the details pane is expanded.
     pub show_details: bool,
+    /// Smoothed per-download transfer speed, in bytes/second.
+    speeds: HashMap<i64, SpeedSample>,
     /// Item to keep selected across a refresh (after a reorder).
     follow: Option<i64>,
 }
@@ -86,6 +89,7 @@ impl App {
             mode: Mode::Normal,
             filter: None,
             show_details: true,
+            speeds: HashMap::new(),
             follow: None,
         }
     }
@@ -132,6 +136,58 @@ impl App {
         self.set_downloads(snapshot.downloads);
         self.daemon = snapshot.daemon;
         self.message = None;
+        self.update_speeds(Instant::now());
+    }
+
+    /// Current smoothed speed for a download, in bytes/second.
+    pub fn speed(&self, id: i64) -> Option<f64> {
+        self.speeds
+            .get(&id)
+            .map(|sample| sample.ema)
+            .filter(|speed| *speed > 0.0)
+    }
+
+    /// Recompute speeds from the byte deltas since the previous snapshot.
+    pub fn update_speeds(&mut self, now: Instant) {
+        let downloading: Vec<(i64, u64)> = self
+            .downloads
+            .iter()
+            .filter(|download| download.status == Status::Downloading)
+            .map(|download| (download.id, download.done_bytes))
+            .collect();
+        let active: HashSet<i64> = downloading.iter().map(|(id, _)| *id).collect();
+        // Paused/finished downloads lose their sample so resume starts fresh.
+        self.speeds.retain(|id, _| active.contains(id));
+
+        for (id, done) in downloading {
+            match self.speeds.get_mut(&id) {
+                Some(sample) => {
+                    let elapsed = now.saturating_duration_since(sample.at).as_secs_f64();
+                    if elapsed <= 0.0 {
+                        continue;
+                    }
+                    let instant = done.saturating_sub(sample.bytes) as f64 / elapsed;
+                    sample.ema = if sample.ema == 0.0 {
+                        instant
+                    } else {
+                        // Exponentially smoothed: stable enough to read.
+                        sample.ema * 0.7 + instant * 0.3
+                    };
+                    sample.bytes = done;
+                    sample.at = now;
+                }
+                None => {
+                    self.speeds.insert(
+                        id,
+                        SpeedSample {
+                            bytes: done,
+                            at: now,
+                            ema: 0.0,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// Handle one key press, returning an action for the event loop.
@@ -319,6 +375,14 @@ impl Default for App {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// One speed sample for a running download.
+#[derive(Debug, Clone, Copy)]
+struct SpeedSample {
+    bytes: u64,
+    at: Instant,
+    ema: f64,
 }
 
 /// Result of editing an input buffer.
@@ -760,6 +824,38 @@ mod tests {
         assert!(!app.show_details);
         app.handle_key(key(KeyCode::Enter));
         assert!(app.show_details);
+    }
+
+    #[test]
+    fn computes_and_smooths_speed() {
+        let mut app = app_with(vec![download(1, "a", Status::Downloading)]);
+        let t0 = Instant::now();
+        app.update_speeds(t0);
+        assert_eq!(app.speed(1), None, "first sample is only a baseline");
+
+        app.downloads[0].done_bytes = 2000;
+        app.update_speeds(t0 + Duration::from_secs(1));
+        let first = app.speed(1).expect("speed");
+        assert!((first - 2000.0).abs() < 1.0, "{first}");
+
+        app.downloads[0].done_bytes = 3000;
+        app.update_speeds(t0 + Duration::from_secs(2));
+        let smoothed = app.speed(1).expect("speed");
+        assert!((smoothed - 1700.0).abs() < 1.0, "{smoothed}");
+    }
+
+    #[test]
+    fn speed_resets_when_the_download_stops() {
+        let mut app = app_with(vec![download(1, "a", Status::Downloading)]);
+        let t0 = Instant::now();
+        app.update_speeds(t0);
+        app.downloads[0].done_bytes = 1000;
+        app.update_speeds(t0 + Duration::from_secs(1));
+        assert!(app.speed(1).is_some());
+
+        app.downloads[0].status = Status::Paused;
+        app.update_speeds(t0 + Duration::from_secs(2));
+        assert_eq!(app.speed(1), None);
     }
 
     #[test]
