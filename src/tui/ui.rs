@@ -173,7 +173,8 @@ fn footer_text(app: &App) -> String {
 fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
     let popup = centered(area, 70, 8);
     frame.render_widget(Clear, popup);
-    let paragraph = Paragraph::new(content.to_owned())
+    let width = popup.width.saturating_sub(2) as usize;
+    let paragraph = Paragraph::new(ellipsize(content, width))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -186,11 +187,13 @@ fn draw_paste_confirm(frame: &mut Frame, content: &str, area: Rect) {
 fn draw_hook_confirm(frame: &mut Frame, source: &str, area: Rect) {
     let popup = centered(area, 70, 8);
     frame.render_widget(Clear, popup);
+    let width = popup.width.saturating_sub(2) as usize;
     let text = format!(
-        "{source}\n\nAttach a completion hook?\n\ny: edit the script   n / Esc: download without"
+        "{}\n\nAttach a completion hook?\n\ny: edit the script   n / Esc: download without",
+        ellipsize(source, width)
     );
     let paragraph = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title("Add download"))
+        .block(Block::default().borders(Borders::ALL).title("Add hook"))
         .wrap(Wrap { trim: true });
     frame.render_widget(paragraph, popup);
 }
@@ -245,6 +248,19 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Shorten `text` to at most `max` characters, adding an ellipsis.
+fn ellipsize(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut shortened: String = text.chars().take(max - 1).collect();
+    shortened.push('…');
+    shortened
+}
+
 /// Human-readable transfer rate.
 pub fn format_rate(bytes_per_second: f64) -> String {
     if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
@@ -267,6 +283,15 @@ pub fn format_rate(bytes_per_second: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipsizes_long_text_by_characters() {
+        assert_eq!(ellipsize("short", 10), "short");
+        assert_eq!(ellipsize("exactly-10", 10), "exactly-10");
+        assert_eq!(ellipsize("this is too long", 10), "this is t…");
+        assert_eq!(ellipsize("ünïcode är också tecken", 8), "ünïcode…");
+        assert_eq!(ellipsize("anything", 0), "");
+    }
 
     #[test]
     fn formats_transfer_rates() {
