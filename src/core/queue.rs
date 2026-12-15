@@ -206,16 +206,15 @@ impl DownloadJob {
         {
             match result {
                 Ok(final_path) => {
-                    let total = store
-                        .get(id)
-                        .map(|download| download.total_bytes)
-                        .unwrap_or(None);
+                    // Re-read so a hook attached while downloading still runs.
+                    let current = store.get(id).unwrap_or_else(|_| download.clone());
+                    let total = current.total_bytes;
                     let _ = store.set_status(id, Status::Completed, None);
                     if let Some(total) = total {
                         let _ = store.set_progress(id, total, Some(total));
                     }
                     drop(store);
-                    run_hook(&download, &final_path);
+                    run_hook(&current, &final_path);
                 }
                 Err(error) => {
                     let _ = store.set_status(id, Status::Error, Some(&error.to_string()));

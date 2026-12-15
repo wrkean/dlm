@@ -212,6 +212,25 @@ fn dispatch(
             scheduler.pause(Some(id));
             (remove_download(store, id, delete_files), false)
         }
+        Request::SetHook { id, hook } => {
+            let Ok(store) = store.lock() else {
+                return (
+                    Response::Error {
+                        message: "store lock poisoned".to_owned(),
+                    },
+                    false,
+                );
+            };
+            match store.set_hook(id, hook.as_deref()) {
+                Ok(()) => (Response::Ok, false),
+                Err(error) => (
+                    Response::Error {
+                        message: error.to_string(),
+                    },
+                    false,
+                ),
+            }
+        }
         Request::Shutdown => (Response::Ok, true),
     }
 }

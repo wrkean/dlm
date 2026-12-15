@@ -203,6 +203,19 @@ impl Store {
         Ok(())
     }
 
+    /// Attach or detach a completion script.
+    pub fn set_hook(&self, id: i64, hook: Option<&str>) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE downloads SET hook = ?2, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+            params![id, hook],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
     /// Delete a download (and its segments), keeping the queue contiguous.
     pub fn remove(&mut self, id: i64) -> Result<bool, StoreError> {
         let tx = self.conn.transaction()?;

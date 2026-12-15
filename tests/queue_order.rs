@@ -21,6 +21,7 @@ async fn slow() -> impl IntoResponse {
 }
 
 async fn named() -> impl IntoResponse {
+    tokio::time::sleep(BODY_DELAY).await;
     (
         [(
             axum::http::header::CONTENT_DISPOSITION,
@@ -310,7 +311,7 @@ async fn runs_the_completion_hook_with_the_final_path() {
             source: format!("{base}/named"),
             dir: None,
             name: None,
-            hook: Some(script.to_string_lossy().into_owned()),
+            hook: None,
         },
     )
     .await
@@ -318,6 +319,19 @@ async fn runs_the_completion_hook_with_the_final_path() {
         Response::Added { download } => download.id,
         other => panic!("unexpected response: {other:?}"),
     };
+    // Attach the hook while the download is running: it must still run.
+    match call(
+        &paths.socket,
+        &Request::SetHook {
+            id,
+            hook: Some(script.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    {
+        Response::Ok => {}
+        other => panic!("unexpected response: {other:?}"),
+    }
     wait_status(&paths.socket, id, Status::Completed).await;
 
     for _ in 0..200 {

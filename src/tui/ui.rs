@@ -145,7 +145,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 fn footer_text(app: &App) -> String {
     let hints = match &app.mode {
         Mode::Normal => {
-            "a add · p pause/resume · d delete · J/K, g/G reorder · / filter · ? help · q quit"
+            "a add · p pause/resume · d delete · h hook · J/K, g/G reorder · / filter · ? help · q quit"
                 .to_owned()
         }
         Mode::Add(buffer) => format!("add: {buffer}_    Enter: add · Esc: cancel"),
@@ -186,6 +186,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         "a       add a download",
         "p       pause / resume",
         "d       delete (confirm)",
+        "h       edit completion hook",
         "J / K   move down / up",
         "g / G   move to top / bottom",
         "j / k   select next / previous",

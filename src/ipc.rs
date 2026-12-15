@@ -35,6 +35,11 @@ pub enum Request {
         id: i64,
         direction: Move,
     },
+    /// Attach or detach a completion script.
+    SetHook {
+        id: i64,
+        hook: Option<String>,
+    },
     /// Delete a download from the queue, optionally with its files.
     Remove {
         id: i64,

@@ -164,6 +164,14 @@ impl RuntimePaths {
             lock: dir.join("daemon.lock"),
         }
     }
+
+    /// Directory holding per-download hook scripts.
+    pub fn hooks_dir(&self) -> PathBuf {
+        self.database
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("hooks")
+    }
 }
 
 /// The default download directory (`~/Downloads`).

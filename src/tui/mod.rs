@@ -1,14 +1,16 @@
 //! Terminal user interface: state, key mapping, and the event loop.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -55,6 +57,10 @@ pub enum Command {
     Remove {
         id: i64,
         delete_files: bool,
+    },
+    /// Open the download's completion script in `$EDITOR`.
+    EditHook {
+        id: i64,
     },
 }
 
@@ -237,6 +243,17 @@ impl App {
                 }
                 None
             }
+            KeyCode::Char('h') => match self
+                .selected_download()
+                .map(|download| (download.id, download.status))
+            {
+                Some((_, Status::Completed)) => {
+                    self.message = Some("download already completed".to_owned());
+                    None
+                }
+                Some((id, _)) => Some(Command::EditHook { id }),
+                None => None,
+            },
             KeyCode::Char('J') => self.move_selected(Move::Down),
             KeyCode::Char('K') => self.move_selected(Move::Up),
             KeyCode::Char('g') => self.move_selected(Move::Top),
@@ -440,15 +457,9 @@ async fn event_loop(
     app: &mut App,
     paths: &RuntimePaths,
 ) -> anyhow::Result<()> {
-    // Blocking terminal reads on a thread; the async loop consumes events.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        while let Ok(event) = crossterm::event::read() {
-            if tx.send(event).is_err() {
-                break;
-            }
-        }
-    });
+    // Demand-driven event stream: it never reads the terminal while we are
+    // not polling it, so an external editor can own the tty.
+    let mut events = EventStream::new();
 
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -461,24 +472,35 @@ async fn event_loop(
         terminal.draw(|frame| ui::draw(frame, app))?;
 
         tokio::select! {
-            event = rx.recv() => match event {
-                Some(Event::Key(key)) => {
+            event = events.next() => match event {
+                Some(Ok(Event::Key(key))) => {
                     if let Some(command) = app.handle_key(key) {
-                        if command == Command::ReadClipboard {
-                            match tokio::task::spawn_blocking(read_clipboard).await {
-                                Ok(Ok(text)) => app.show_paste(text),
-                                Ok(Err(message)) => app.message = Some(message),
-                                Err(error) => {
-                                    app.message = Some(format!("clipboard task failed: {error}"));
+                        match command {
+                            Command::ReadClipboard => {
+                                match tokio::task::spawn_blocking(read_clipboard).await {
+                                    Ok(Ok(text)) => app.show_paste(text),
+                                    Ok(Err(message)) => app.message = Some(message),
+                                    Err(error) => {
+                                        app.message =
+                                            Some(format!("clipboard task failed: {error}"));
+                                    }
                                 }
                             }
-                        } else {
-                            execute(command, paths).await;
-                            refresh(app, paths).await;
+                            Command::EditHook { id } => {
+                                if let Err(message) = edit_hook(terminal, paths, id).await {
+                                    app.message = Some(message);
+                                }
+                                refresh(app, paths).await;
+                            }
+                            command => {
+                                execute(command, paths).await;
+                                refresh(app, paths).await;
+                            }
                         }
                     }
                 }
-                Some(_) => {}
+                Some(Ok(_)) => {}
+                Some(Err(error)) => app.message = Some(format!("terminal event error: {error}")),
                 None => app.should_quit = true,
             },
             _ = ticker.tick(), if !refresh_in_flight => {
@@ -521,6 +543,8 @@ async fn execute(command: Command, paths: &RuntimePaths) {
     let request = match command {
         // Handled by the event loop, which reads the clipboard off-thread.
         Command::ReadClipboard => return,
+        // Handled by the event loop, which suspends the TUI for the editor.
+        Command::EditHook { .. } => return,
         Command::Add { source } => Request::Add {
             source,
             dir: None,
@@ -533,6 +557,102 @@ async fn execute(command: Command, paths: &RuntimePaths) {
         Command::Remove { id, delete_files } => Request::Remove { id, delete_files },
     };
     let _ = ipc::call(&paths.socket, &request).await;
+}
+
+/// Editor program and arguments: `$EDITOR` (default `nano`), split on spaces.
+fn editor_command_from(editor: Option<&str>) -> (String, Vec<String>) {
+    let editor = editor
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("nano");
+    let mut words = editor.split_whitespace().map(str::to_owned);
+    let program = words.next().unwrap_or_else(|| "nano".to_owned());
+    (program, words.collect())
+}
+
+fn editor_command() -> (String, Vec<String>) {
+    editor_command_from(std::env::var("EDITOR").ok().as_deref())
+}
+
+/// Leave the TUI so an external program can own the terminal.
+fn suspend(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> std::io::Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    )
+}
+
+/// Re-enter the TUI after an external program exits.
+fn restore(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> std::io::Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        crossterm::cursor::Hide
+    )?;
+    terminal.clear()
+}
+
+async fn run_editor(file: &Path) -> std::io::Result<()> {
+    let (program, arguments) = editor_command();
+    let status = tokio::process::Command::new(program)
+        .args(arguments)
+        .arg(file)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "editor exited with {status}"
+        )))
+    }
+}
+
+/// Edit a download's hook script in `$EDITOR`, then attach it. An emptied
+/// script detaches the hook.
+async fn edit_hook(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    paths: &RuntimePaths,
+    id: i64,
+) -> Result<(), String> {
+    let dir = paths.hooks_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| format!("create hooks directory: {error}"))?;
+    let file = dir.join(format!("{id}.sh"));
+    if !file.exists() {
+        let template = format!(
+            "#!/bin/sh\n\
+             # Runs when download #{id} completes.\n\
+             # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
+             # Empty this file to detach the hook.\n\n"
+        );
+        tokio::fs::write(&file, template)
+            .await
+            .map_err(|error| format!("write hook script: {error}"))?;
+    }
+
+    suspend(terminal).map_err(|error| format!("suspend TUI: {error}"))?;
+    let outcome = run_editor(&file).await;
+    restore(terminal).map_err(|error| format!("restore TUI: {error}"))?;
+    outcome.map_err(|error| format!("editor: {error}"))?;
+
+    let empty = tokio::fs::metadata(&file)
+        .await
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(true);
+    let hook = (!empty).then(|| file.to_string_lossy().into_owned());
+    match ipc::call(&paths.socket, &Request::SetHook { id, hook }).await {
+        Ok(Response::Ok) => Ok(()),
+        Ok(Response::Error { message }) => Err(message),
+        Ok(_) => Err("unexpected response from daemon".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// One poll of the daemon's state.
@@ -858,6 +978,32 @@ mod tests {
         app.downloads[0].status = Status::Paused;
         app.update_speeds(t0 + Duration::from_secs(2));
         assert_eq!(app.speed(1), None);
+    }
+
+    #[test]
+    fn h_edits_the_hook_of_the_selected_download() {
+        let mut app = app_with(vec![download(3, "a", Status::Queued)]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('h'))),
+            Some(Command::EditHook { id: 3 })
+        );
+
+        let mut app = app_with(vec![download(3, "a", Status::Completed)]);
+        assert_eq!(app.handle_key(key(KeyCode::Char('h'))), None);
+        assert_eq!(app.message.as_deref(), Some("download already completed"));
+    }
+
+    #[test]
+    fn parses_the_editor_command() {
+        assert_eq!(editor_command_from(None), ("nano".to_owned(), Vec::new()));
+        assert_eq!(
+            editor_command_from(Some("  ")),
+            ("nano".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            editor_command_from(Some("code -w")),
+            ("code".to_owned(), vec!["-w".to_owned()])
+        );
     }
 
     #[test]
