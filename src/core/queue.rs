@@ -231,16 +231,23 @@ impl DownloadJob {
         let probe = http::probe(&self.client, &download.source).await?;
 
         // Adopt the server's filename when ours was auto-derived from an
-        // opaque URL. Explicit names (and in-flight resumes) are kept.
+        // opaque URL. Explicit names are kept, and an existing .part file is
+        // moved along so resume progress survives the rename.
         let mut name = download.name.clone();
         let existing_part = download.dir.join(format!("{name}.part"));
         if name == http::derive_name(&download.source)
-            && !existing_part.exists()
             && let Some(remote) = probe.filename.as_deref().and_then(http::sanitize_filename)
             && remote != name
-            && self.lock_store()?.set_name(download.id, &remote).is_ok()
         {
-            name = remote;
+            let target_part = download.dir.join(format!("{remote}.part"));
+            let can_rename = if existing_part.exists() {
+                move_part_files(&existing_part, &target_part).await
+            } else {
+                true
+            };
+            if can_rename && self.lock_store()?.set_name(download.id, &remote).is_ok() {
+                name = remote;
+            }
         }
 
         let final_path = download.dir.join(&name);
@@ -302,6 +309,18 @@ impl DownloadJob {
     }
 }
 
+/// Move a `.part` file (and its metadata sidecar) to a new name.
+async fn move_part_files(from: &std::path::Path, to: &std::path::Path) -> bool {
+    if tokio::fs::rename(from, to).await.is_err() {
+        return false;
+    }
+    let from_meta = http::meta_path(from);
+    if from_meta.exists() {
+        let _ = tokio::fs::rename(&from_meta, http::meta_path(to)).await;
+    }
+    true
+}
+
 /// Persist progress at most every this many bytes, not on every network chunk.
 const PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
 
@@ -322,5 +341,28 @@ mod tests {
             PROGRESS_FLUSH_BYTES * 2,
             PROGRESS_FLUSH_BYTES * 2 + 10
         ));
+    }
+
+    #[tokio::test]
+    async fn moves_part_and_meta_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let from = dir.path().join("old.part");
+        let to = dir.path().join("new.part");
+        std::fs::write(&from, b"data").expect("part");
+        std::fs::write(http::meta_path(&from), b"meta").expect("meta");
+
+        assert!(move_part_files(&from, &to).await);
+
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).expect("part"), b"data");
+        assert_eq!(std::fs::read(http::meta_path(&to)).expect("meta"), b"meta");
+    }
+
+    #[tokio::test]
+    async fn moving_a_missing_part_file_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let from = dir.path().join("missing.part");
+        let to = dir.path().join("new.part");
+        assert!(!move_part_files(&from, &to).await);
     }
 }
