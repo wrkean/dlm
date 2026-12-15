@@ -47,6 +47,10 @@ impl Config {
     /// error.
     pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let path = explicit.map_or_else(config_path, Path::to_path_buf);
+        if explicit.is_none() {
+            // First run: leave a commented config behind, best effort.
+            write_default_if_missing(&path, &Self::default());
+        }
         let mut config = match fs::read_to_string(&path) {
             Ok(contents) => toml::from_str(&contents).map_err(|source| ConfigError::Parse {
                 path: path.clone(),
@@ -99,6 +103,61 @@ pub enum ConfigError {
     Invalid(String),
     #[error("config file not found: {0}")]
     NotFound(PathBuf),
+}
+
+/// Default configuration as a commented TOML document.
+fn default_config_toml(config: &Config) -> String {
+    format!(
+        "\
+# dlm configuration.
+# Every key is optional; the values below are the defaults.
+
+# Directory downloads are written to.
+download_dir = \"{download_dir}\"
+
+# Maximum number of downloads running at the same time.
+max_concurrent = {max_concurrent}
+
+# Parallel HTTP connections per download.
+connections_per_download = {connections_per_download}
+
+# Torrent listen port; 0 picks a random free port.
+listen_port = {listen_port}
+
+# Keep seeding finished torrents.
+seed = {seed}
+
+# Editor used to write completion hooks.
+# Falls back to $EDITOR, then nano. GUI editors need a wait flag:
+# editor = \"code -w\"
+",
+        download_dir = toml_string(&config.download_dir.to_string_lossy()),
+        max_concurrent = config.max_concurrent,
+        connections_per_download = config.connections_per_download,
+        listen_port = config.listen_port,
+        seed = config.seed,
+    )
+}
+
+fn toml_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Create the config file with defaults when it does not exist yet.
+///
+/// Uses `create_new`, so concurrent first runs (CLI and daemon) cannot
+/// clobber each other or an existing file.
+fn write_default_if_missing(path: &Path, config: &Config) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, default_config_toml(config).as_bytes())
+        });
 }
 
 /// The user's home directory (`.` when `HOME` is unset).
@@ -255,6 +314,41 @@ mod tests {
 
         assert_eq!(config.max_concurrent, 2);
         assert_eq!(config.download_dir, home_dir().join("dl"));
+    }
+
+    #[test]
+    fn default_config_template_roundtrips() {
+        let defaults = Config::default();
+        let template = default_config_toml(&defaults);
+        assert!(template.contains("# Maximum number of downloads running at the same time."));
+
+        let parsed: Config = toml::from_str(&template).expect("template parses");
+        assert_eq!(parsed.download_dir, defaults.download_dir);
+        assert_eq!(parsed.max_concurrent, defaults.max_concurrent);
+        assert_eq!(
+            parsed.connections_per_download,
+            defaults.connections_per_download
+        );
+        assert_eq!(parsed.listen_port, defaults.listen_port);
+        assert_eq!(parsed.seed, defaults.seed);
+        assert_eq!(parsed.editor, defaults.editor);
+    }
+
+    #[test]
+    fn default_config_is_written_only_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("dlm/config.toml");
+        let config = Config::default();
+
+        write_default_if_missing(&path, &config);
+        assert!(path.exists());
+
+        fs::write(&path, "max_concurrent = 7\n").expect("modify");
+        write_default_if_missing(&path, &config);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "max_concurrent = 7\n"
+        );
     }
 
     #[test]

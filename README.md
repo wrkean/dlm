@@ -72,7 +72,8 @@ editor = "code -w"             # hook editor (default: $EDITOR, then nano)
 ```
 
 Runtime state lives in `~/.local/share/dlm/` (`dlm.db`, the socket, and hook
-scripts). `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are honored.
+scripts). `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are honored. On first run the
+config file is created with the defaults and a comment for every key.
 
 ## Completion hooks
 
