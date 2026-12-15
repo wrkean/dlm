@@ -56,6 +56,7 @@ fn config(dir: &Path, max_concurrent: usize) -> Config {
         connections_per_download: 1,
         listen_port: 0,
         seed: false,
+        editor: None,
     }
 }
 

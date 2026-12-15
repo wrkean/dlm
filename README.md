@@ -68,6 +68,7 @@ max_concurrent = 3             # simultaneous downloads
 connections_per_download = 8   # parallel HTTP connections per download
 listen_port = 0                # torrent listen port (0 = random)
 seed = false                   # keep seeding completed torrents
+editor = "code -w"             # hook editor (default: $EDITOR, then nano)
 ```
 
 Runtime state lives in `~/.local/share/dlm/` (`dlm.db`, the socket, and hook

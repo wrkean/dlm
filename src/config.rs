@@ -23,6 +23,8 @@ pub struct Config {
     pub listen_port: u16,
     /// Keep seeding completed torrents.
     pub seed: bool,
+    /// Editor for writing hooks; falls back to `$EDITOR`, then `nano`.
+    pub editor: Option<String>,
 }
 
 impl Default for Config {
@@ -33,6 +35,7 @@ impl Default for Config {
             connections_per_download: 8,
             listen_port: 0,
             seed: false,
+            editor: None,
         }
     }
 }
@@ -230,6 +233,7 @@ mod tests {
         assert_eq!(config.connections_per_download, 8);
         assert_eq!(config.listen_port, 0);
         assert!(!config.seed);
+        assert_eq!(config.editor, None);
         assert!(config.download_dir.ends_with("Downloads"));
     }
 

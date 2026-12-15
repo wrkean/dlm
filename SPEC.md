@@ -175,7 +175,8 @@ http_segments(
 
 Config keys (defaults): `download_dir = "~/Downloads"`,
 `max_concurrent = 3`, `connections_per_download = 8`,
-`listen_port = <random>` (torrent), `seed = false`.
+`listen_port = <random>` (torrent), `seed = false`,
+`editor = <$EDITOR or nano>`.
 
 ## Code Style
 

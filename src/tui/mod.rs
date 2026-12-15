@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::config::RuntimePaths;
+use crate::config::{Config, RuntimePaths};
 use crate::core::types::{Download, Move, Status};
 use crate::ipc::{self, DaemonStatus, Request, Response};
 
@@ -649,7 +649,7 @@ fn edit(code: KeyCode, modifiers: KeyModifiers, mut buffer: String) -> Edited {
 }
 
 /// Run the interactive UI until the user quits.
-pub async fn run(paths: RuntimePaths) -> anyhow::Result<()> {
+pub async fn run(paths: RuntimePaths, config: Config) -> anyhow::Result<()> {
     let mut app = App::new();
     refresh(&mut app, &paths).await;
 
@@ -659,7 +659,7 @@ pub async fn run(paths: RuntimePaths) -> anyhow::Result<()> {
         .context("enter alternate screen")?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).context("create terminal")?;
 
-    let result = event_loop(&mut terminal, &mut app, &paths).await;
+    let result = event_loop(&mut terminal, &mut app, &paths, &config).await;
 
     disable_raw_mode().context("disable raw mode")?;
     execute!(
@@ -675,6 +675,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     paths: &RuntimePaths,
+    config: &Config,
 ) -> anyhow::Result<()> {
     // Demand-driven event stream: it never reads the terminal while we are
     // not polling it, so an external editor can own the tty.
@@ -706,13 +707,13 @@ async fn event_loop(
                                 }
                             }
                             Command::EditHook { id } => {
-                                if let Err(message) = edit_hook(terminal, paths, id).await {
+                                if let Err(message) = edit_hook(terminal, paths, id, config).await {
                                     app.message = Some(message);
                                 }
                                 refresh(app, paths).await;
                             }
                             Command::EditNewHook { source } => {
-                                match edit_pending_hook(terminal, paths).await {
+                                match edit_pending_hook(terminal, paths, config).await {
                                     Ok(Some(script)) => {
                                         app.mode = Mode::SaveHookPrompt { source, script };
                                     }
@@ -762,7 +763,7 @@ async fn event_loop(
                                 app.open_hook_picker(source, entries);
                             }
                             Command::EditSavedHook { source, name } => {
-                                match edit_saved_hook(terminal, paths, &name).await {
+                                match edit_saved_hook(terminal, paths, &name, config).await {
                                     Ok(Some(hook)) => {
                                         execute(Command::Add { source, hook: Some(hook) }, paths)
                                             .await;
@@ -848,18 +849,23 @@ async fn execute(command: Command, paths: &RuntimePaths) {
     let _ = ipc::call(&paths.socket, &request).await;
 }
 
-/// Editor program and arguments: `$EDITOR` (default `nano`), split on spaces.
-fn editor_command_from(editor: Option<&str>) -> (String, Vec<String>) {
-    let editor = editor
+/// Editor program and arguments: config, then `$EDITOR`, then `nano`.
+fn editor_command_from(
+    configured: Option<&str>,
+    environment: Option<&str>,
+) -> (String, Vec<String>) {
+    let editor = configured
         .filter(|value| !value.trim().is_empty())
+        .or_else(|| environment.filter(|value| !value.trim().is_empty()))
         .unwrap_or("nano");
     let mut words = editor.split_whitespace().map(str::to_owned);
     let program = words.next().unwrap_or_else(|| "nano".to_owned());
     (program, words.collect())
 }
 
-fn editor_command() -> (String, Vec<String>) {
-    editor_command_from(std::env::var("EDITOR").ok().as_deref())
+fn editor_command(config: &Config) -> (String, Vec<String>) {
+    let environment = std::env::var("EDITOR").ok();
+    editor_command_from(config.editor.as_deref(), environment.as_deref())
 }
 
 /// Leave the TUI so an external program can own the terminal.
@@ -883,8 +889,8 @@ fn restore(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> std::i
     terminal.clear()
 }
 
-async fn run_editor(file: &Path) -> std::io::Result<()> {
-    let (program, arguments) = editor_command();
+async fn run_editor(file: &Path, config: &Config) -> std::io::Result<()> {
+    let (program, arguments) = editor_command(config);
     let status = tokio::process::Command::new(program)
         .args(arguments)
         .arg(file)
@@ -905,9 +911,10 @@ async fn run_editor(file: &Path) -> std::io::Result<()> {
 async fn run_editor_session(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     file: &Path,
+    config: &Config,
 ) -> Result<(), String> {
     suspend(terminal).map_err(|error| format!("suspend TUI: {error}"))?;
-    let outcome = run_editor(file).await;
+    let outcome = run_editor(file, config).await;
     restore(terminal).map_err(|error| format!("restore TUI: {error}"))?;
     outcome.map_err(|error| format!("editor: {error}"))
 }
@@ -940,6 +947,7 @@ async fn edit_hook(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     paths: &RuntimePaths,
     id: i64,
+    config: &Config,
 ) -> Result<(), String> {
     let dir = paths.hooks_dir();
     tokio::fs::create_dir_all(&dir)
@@ -959,7 +967,7 @@ async fn edit_hook(
             .map_err(|error| format!("write hook script: {error}"))?;
     }
 
-    run_editor_session(terminal, &file).await?;
+    run_editor_session(terminal, &file, config).await?;
 
     if script_has_commands(&file).await {
         set_hook(paths, id, Some(file.to_string_lossy().into_owned())).await
@@ -1001,6 +1009,7 @@ async fn edit_saved_hook(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     paths: &RuntimePaths,
     name: &str,
+    config: &Config,
 ) -> Result<Option<String>, String> {
     let file = saved_hook_path(paths, name);
     if let Some(parent) = file.parent() {
@@ -1019,7 +1028,7 @@ async fn edit_saved_hook(
             .map_err(|error| format!("write hook script: {error}"))?;
     }
 
-    run_editor_session(terminal, &file).await?;
+    run_editor_session(terminal, &file, config).await?;
     if script_has_commands(&file).await {
         return Ok(Some(file.to_string_lossy().into_owned()));
     }
@@ -1033,6 +1042,7 @@ async fn edit_saved_hook(
 async fn edit_pending_hook(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     paths: &RuntimePaths,
+    config: &Config,
 ) -> Result<Option<PathBuf>, String> {
     let dir = paths.hooks_dir();
     tokio::fs::create_dir_all(&dir)
@@ -1051,7 +1061,7 @@ async fn edit_pending_hook(
         .await
         .map_err(|error| format!("write hook script: {error}"))?;
 
-    run_editor_session(terminal, &file).await?;
+    run_editor_session(terminal, &file, config).await?;
     if !script_has_commands(&file).await {
         let _ = tokio::fs::remove_file(&file).await;
         return Ok(None);
@@ -1425,13 +1435,20 @@ mod tests {
 
     #[test]
     fn parses_the_editor_command() {
-        assert_eq!(editor_command_from(None), ("nano".to_owned(), Vec::new()));
         assert_eq!(
-            editor_command_from(Some("  ")),
+            editor_command_from(None, None),
             ("nano".to_owned(), Vec::new())
         );
         assert_eq!(
-            editor_command_from(Some("code -w")),
+            editor_command_from(Some("  "), Some("")),
+            ("nano".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            editor_command_from(None, Some("vim")),
+            ("vim".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            editor_command_from(Some("code -w"), Some("vim")),
             ("code".to_owned(), vec!["-w".to_owned()])
         );
     }

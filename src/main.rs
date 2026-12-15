@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
         None => {
             if std::io::stdout().is_terminal() {
                 daemon::ensure_running(&paths, cli.config.as_deref()).await?;
-                dlm::tui::run(paths).await?;
+                dlm::tui::run(paths, config).await?;
             } else {
                 Cli::command().print_help()?;
                 println!();
