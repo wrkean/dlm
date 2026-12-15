@@ -1,7 +1,7 @@
 //! Terminal user interface: state, key mapping, and the event loop.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -32,6 +32,12 @@ pub enum Mode {
     ConfirmPaste(String),
     /// Asking whether to attach a completion hook to a new download.
     ConfirmHook(String),
+    /// Choosing an existing hook script from disk.
+    HookPicker {
+        source: String,
+        entries: Vec<PathBuf>,
+        selected: usize,
+    },
     /// Waiting for y/x/n on a delete.
     ConfirmDelete,
     /// Help overlay is open.
@@ -47,6 +53,10 @@ pub enum Command {
     },
     /// Open the editor for a new download's hook before adding it.
     EditNewHook {
+        source: String,
+    },
+    /// List saved hook scripts for a new download.
+    OpenHookPicker {
         source: String,
     },
     /// Read the clipboard and show a confirmation popup.
@@ -216,6 +226,11 @@ impl App {
             Mode::Filter(buffer) => self.filter_key(key, buffer),
             Mode::ConfirmPaste(source) => self.paste_confirm_key(key, source),
             Mode::ConfirmHook(source) => self.hook_confirm_key(key, source),
+            Mode::HookPicker {
+                source,
+                entries,
+                selected,
+            } => self.hook_picker_key(key, source, entries, selected),
         }
     }
 
@@ -365,13 +380,69 @@ impl App {
         }
     }
 
-    /// Hook decision for a new download: y edits a script, n/Esc skips.
+    /// Hook decision for a new download: y edits a script, l picks a saved
+    /// one, n/Esc skips.
     fn hook_confirm_key(&mut self, key: KeyEvent, source: String) -> Option<Command> {
         match key.code {
             KeyCode::Char('y') => Some(Command::EditNewHook { source }),
+            KeyCode::Char('l') => Some(Command::OpenHookPicker { source }),
             KeyCode::Char('n') | KeyCode::Esc => Some(Command::Add { source, hook: None }),
             _ => {
                 self.mode = Mode::ConfirmHook(source);
+                None
+            }
+        }
+    }
+
+    /// Show the saved hooks for `source`.
+    pub fn open_hook_picker(&mut self, source: String, entries: Vec<PathBuf>) {
+        self.mode = Mode::HookPicker {
+            source,
+            entries,
+            selected: 0,
+        };
+    }
+
+    fn hook_picker_key(
+        &mut self,
+        key: KeyEvent,
+        source: String,
+        entries: Vec<PathBuf>,
+        selected: usize,
+    ) -> Option<Command> {
+        let last = entries.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.mode = Mode::HookPicker {
+                    source,
+                    entries,
+                    selected: (selected + 1).min(last),
+                };
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.mode = Mode::HookPicker {
+                    source,
+                    entries,
+                    selected: selected.saturating_sub(1),
+                };
+                None
+            }
+            KeyCode::Enter => entries.get(selected).map(|path| Command::Add {
+                source,
+                hook: Some(path.to_string_lossy().into_owned()),
+            }),
+            KeyCode::Char('n') => Some(Command::EditNewHook { source }),
+            KeyCode::Esc => {
+                self.mode = Mode::ConfirmHook(source);
+                None
+            }
+            _ => {
+                self.mode = Mode::HookPicker {
+                    source,
+                    entries,
+                    selected,
+                };
                 None
             }
         }
@@ -528,6 +599,10 @@ async fn event_loop(
                                 execute(Command::Add { source, hook }, paths).await;
                                 refresh(app, paths).await;
                             }
+                            Command::OpenHookPicker { source } => {
+                                let entries = saved_hooks(paths).await;
+                                app.open_hook_picker(source, entries);
+                            }
                             command => {
                                 execute(command, paths).await;
                                 refresh(app, paths).await;
@@ -580,7 +655,9 @@ async fn execute(command: Command, paths: &RuntimePaths) {
         // Handled by the event loop, which reads the clipboard off-thread.
         Command::ReadClipboard => return,
         // Handled by the event loop, which suspends the TUI for the editor.
-        Command::EditHook { .. } | Command::EditNewHook { .. } => return,
+        Command::EditHook { .. } | Command::EditNewHook { .. } | Command::OpenHookPicker { .. } => {
+            return;
+        }
         Command::Add { source, hook } => Request::Add {
             source,
             dir: None,
@@ -700,6 +777,21 @@ async fn edit_hook(
         Ok(_) => Err("unexpected response from daemon".to_owned()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Hook scripts saved on disk, sorted by path.
+async fn saved_hooks(paths: &RuntimePaths) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    if let Ok(mut dir) = tokio::fs::read_dir(paths.hooks_dir()).await {
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "sh") {
+                entries.push(path);
+            }
+        }
+    }
+    entries.sort();
+    entries
 }
 
 /// Edit a hook script for a download that has not been enqueued yet.
@@ -1106,6 +1198,60 @@ mod tests {
         assert_eq!(
             editor_command_from(Some("code -w")),
             ("code".to_owned(), vec!["-w".to_owned()])
+        );
+    }
+
+    #[test]
+    fn hook_dialog_can_open_the_saved_hooks() {
+        let mut app = App::new();
+        app.mode = Mode::ConfirmHook("https://example.com/f.bin".to_owned());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('l'))),
+            Some(Command::OpenHookPicker {
+                source: "https://example.com/f.bin".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn hook_picker_reuses_the_selected_hook() {
+        let mut app = App::new();
+        let entries = vec![PathBuf::from("/hooks/a.sh"), PathBuf::from("/hooks/b.sh")];
+        app.open_hook_picker("https://example.com/f.bin".to_owned(), entries.clone());
+
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(Command::Add {
+                source: "https://example.com/f.bin".to_owned(),
+                hook: Some(entries[1].to_string_lossy().into_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn hook_picker_clamps_selection_and_goes_back() {
+        let mut app = App::new();
+        app.open_hook_picker("u".to_owned(), vec![PathBuf::from("/hooks/a.sh")]);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        match &app.mode {
+            Mode::HookPicker { selected, .. } => assert_eq!(*selected, 0),
+            other => panic!("unexpected mode: {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::ConfirmHook("u".to_owned()));
+    }
+
+    #[test]
+    fn hook_picker_can_create_a_new_hook() {
+        let mut app = App::new();
+        app.open_hook_picker("u".to_owned(), Vec::new());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('n'))),
+            Some(Command::EditNewHook {
+                source: "u".to_owned()
+            })
         );
     }
 

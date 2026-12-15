@@ -1,6 +1,8 @@
 //! Rendering for the TUI. Every function here is pure: no I/O, no terminal
 //! access, so app state stays testable without a terminal.
 
+use std::path::PathBuf;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,6 +32,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Mode::Help => draw_help(frame, frame.area()),
         Mode::ConfirmPaste(content) => draw_paste_confirm(frame, content, frame.area()),
         Mode::ConfirmHook(source) => draw_hook_confirm(frame, source, frame.area()),
+        Mode::HookPicker {
+            entries, selected, ..
+        } => draw_hook_picker(frame, entries, *selected, frame.area()),
         _ => {}
     }
 }
@@ -155,7 +160,11 @@ fn footer_text(app: &App) -> String {
             "add clipboard content to the queue?  Enter/y: add · n/Esc: cancel".to_owned()
         }
         Mode::ConfirmHook(_) => {
-            "attach a completion hook?  y: edit script · n/Esc: download without".to_owned()
+            "attach a completion hook?  y: edit script · l: saved hooks · n/Esc: download without"
+                .to_owned()
+        }
+        Mode::HookPicker { .. } => {
+            "j/k: choose · Enter: use hook · n: new hook · Esc: back".to_owned()
         }
         Mode::ConfirmDelete => {
             "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
@@ -196,6 +205,36 @@ fn draw_hook_confirm(frame: &mut Frame, source: &str, area: Rect) {
         .block(Block::default().borders(Borders::ALL).title("Add hook"))
         .wrap(Wrap { trim: true });
     frame.render_widget(paragraph, popup);
+}
+
+fn draw_hook_picker(frame: &mut Frame, entries: &[PathBuf], selected: usize, area: Rect) {
+    let popup = centered(area, 70, 14);
+    frame.render_widget(Clear, popup);
+    let items: Vec<ListItem> = if entries.is_empty() {
+        vec![ListItem::new(
+            "No saved hooks yet. Press 'n' to create one.",
+        )]
+    } else {
+        entries
+            .iter()
+            .map(|path| {
+                ListItem::new(
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string()),
+                )
+            })
+            .collect()
+    };
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title("Saved hooks"))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default();
+    if !entries.is_empty() {
+        state.select(Some(selected));
+    }
+    frame.render_stateful_widget(list, popup, &mut state);
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
