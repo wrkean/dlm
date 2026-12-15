@@ -333,9 +333,25 @@ fn run_hook(download: &Download, file: &Path) {
         .env("DLM_FILE", file)
         .env("DLM_NAME", file.file_name().unwrap_or_default())
         .env("DLM_DIR", &download.dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
+
+    // Keep hook output for debugging: <hook>.log next to the script.
+    let log_path = hook.with_extension("log");
+    let (stdout, stderr) = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(clone) => (
+                std::process::Stdio::from(file),
+                std::process::Stdio::from(clone),
+            ),
+            Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+        },
+        Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+    };
+    command.stdout(stdout).stderr(stderr);
 
     match command.spawn() {
         Ok(mut child) => {

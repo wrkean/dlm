@@ -630,6 +630,7 @@ async fn edit_hook(
             "#!/bin/sh\n\
              # Runs when download #{id} completes.\n\
              # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
+             # Output is appended to {id}.log next to this script.\n\
              # Empty this file to detach the hook.\n\n"
         );
         tokio::fs::write(&file, template)
