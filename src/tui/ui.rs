@@ -5,9 +5,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use super::App;
+use super::{App, Mode};
 use crate::core::types::{Download, Status};
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -15,33 +15,39 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(7),
+            Constraint::Length(if app.show_details { 7 } else { 0 }),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
     draw_list(frame, app, chunks[0]);
-    draw_details(frame, app, chunks[1]);
+    if app.show_details {
+        draw_details(frame, app, chunks[1]);
+    }
     draw_footer(frame, app, chunks[2]);
+
+    if app.mode == Mode::Help {
+        draw_help(frame, frame.area());
+    }
 }
 
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .downloads
+    let visible = app.visible();
+    let items: Vec<ListItem> = visible
         .iter()
         .map(|download| ListItem::new(row(download)))
         .collect();
+    let title = match &app.filter {
+        Some(filter) => format!("Downloads ({}) [filter: {filter}]", app.downloads.len()),
+        None => format!("Downloads ({})", app.downloads.len()),
+    };
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Downloads ({})", app.downloads.len())),
-        )
+        .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
 
     let mut state = ListState::default();
-    if !app.downloads.is_empty() {
+    if !visible.is_empty() {
         state.select(Some(app.selected));
     }
     frame.render_stateful_widget(list, area, &mut state);
@@ -127,20 +133,60 @@ fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = "j/k: move  q: quit";
-    let right = app.message.clone().or_else(|| {
-        app.daemon.as_ref().map(|status| {
-            format!(
-                "daemon {} · {}/{} active",
-                status.pid, status.active_downloads, status.total_downloads
-            )
-        })
-    });
-    let line = match right {
-        Some(right) => format!("{hint}    {right}"),
-        None => hint.to_owned(),
+    frame.render_widget(Paragraph::new(footer_text(app)), area);
+}
+
+fn footer_text(app: &App) -> String {
+    let hints = match &app.mode {
+        Mode::Normal => {
+            "a add · p pause/resume · d delete · J/K, g/G reorder · / filter · ? help · q quit"
+                .to_owned()
+        }
+        Mode::Add(buffer) => format!("add: {buffer}_    Enter: add · Esc: cancel"),
+        Mode::Filter(buffer) => format!("filter: {buffer}_    Enter: apply · Esc: clear"),
+        Mode::ConfirmDelete => {
+            "delete selected? y: remove from queue · x: remove and delete files · n/Esc: cancel"
+                .to_owned()
+        }
+        Mode::Help => "any key: close help".to_owned(),
     };
-    frame.render_widget(Paragraph::new(line), area);
+    match (&app.message, &app.daemon) {
+        (Some(message), _) => format!("{hints}    {message}"),
+        (None, Some(status)) => format!("{hints}    daemon {}", status.pid),
+        _ => hints,
+    }
+}
+
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let popup = centered(area, 46, 12);
+    frame.render_widget(Clear, popup);
+    let lines = [
+        "a       add a download",
+        "p       pause / resume",
+        "d       delete (confirm)",
+        "J / K   move down / up",
+        "g / G   move to top / bottom",
+        "j / k   select next / previous",
+        "Enter   toggle details",
+        "/       filter",
+        "?       close help",
+        "q       quit",
+    ];
+    let paragraph = Paragraph::new(lines.join("\n"))
+        .block(Block::default().borders(Borders::ALL).title("Keys"))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 /// Human-readable byte count.
@@ -171,5 +217,15 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn centers_without_overflowing_small_areas() {
+        let area = Rect::new(0, 0, 20, 5);
+        let popup = centered(area, 46, 12);
+        assert_eq!(popup.width, 20);
+        assert_eq!(popup.height, 5);
+        assert_eq!(popup.x, 0);
+        assert_eq!(popup.y, 0);
     }
 }

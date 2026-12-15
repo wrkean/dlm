@@ -60,11 +60,11 @@ vertically: each phase leaves a usable, tested tool.
 ### Phase 3: TUI
 
 - [x] Task 8: TUI app state and queue list view with live progress
-- [ ] Task 9: TUI actions and the full keyboard map: add, pause/resume, reorder, delete, filter, help
+- [x] Task 9: TUI actions and the full keyboard map: add, pause/resume, reorder, delete, filter, help
 
 ### Checkpoint: TUI
 
-- [ ] TUI and CLI observe identical daemon state
+- [x] TUI and CLI observe identical daemon state
 - [ ] Every keybinding in the SPEC.md keymap works; app-state unit tests pass; manual render check done
 - [ ] Human review before Phase 4
 

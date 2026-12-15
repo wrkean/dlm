@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -12,34 +12,33 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::config::RuntimePaths;
-use crate::core::types::Download;
+use crate::core::types::{Download, Move, Status};
 use crate::ipc::{self, DaemonStatus, Request, Response};
 
 pub mod ui;
 
-/// What a key press asks the app to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Quit,
-    SelectNext,
-    SelectPrevious,
-    SelectFirst,
-    SelectLast,
+/// What the UI is currently doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// Typing a URL or magnet for a new download.
+    Add(String),
+    /// Typing a queue filter.
+    Filter(String),
+    /// Waiting for y/x/n on a delete.
+    ConfirmDelete,
+    /// Help overlay is open.
+    Help,
 }
 
-/// Translate a key event into an action. Pure, so the keymap is unit-tested.
-pub fn action_for(key: KeyEvent) -> Option<Action> {
-    if key.kind != KeyEventKind::Press {
-        return None;
-    }
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
-        KeyCode::Char('j') | KeyCode::Down => Some(Action::SelectNext),
-        KeyCode::Char('k') | KeyCode::Up => Some(Action::SelectPrevious),
-        KeyCode::Home => Some(Action::SelectFirst),
-        KeyCode::End => Some(Action::SelectLast),
-        _ => None,
-    }
+/// A side effect the UI asks the event loop to perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Add { source: String },
+    Pause { id: Option<i64> },
+    Resume { id: Option<i64> },
+    Move { id: i64, direction: Move },
+    Remove { id: i64, delete_files: bool },
 }
 
 /// UI state. Mutations go through methods so behavior is testable without a
@@ -47,10 +46,17 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
 #[derive(Debug)]
 pub struct App {
     pub downloads: Vec<Download>,
+    /// Index into the filtered view.
     pub selected: usize,
     pub daemon: Option<DaemonStatus>,
     pub should_quit: bool,
     pub message: Option<String>,
+    pub mode: Mode,
+    pub filter: Option<String>,
+    /// Whether the details pane is expanded.
+    pub show_details: bool,
+    /// Item to keep selected across a refresh (after a reorder).
+    follow: Option<i64>,
 }
 
 impl App {
@@ -61,44 +67,236 @@ impl App {
             daemon: None,
             should_quit: false,
             message: None,
+            mode: Mode::Normal,
+            filter: None,
+            show_details: true,
+            follow: None,
         }
     }
 
-    pub fn apply(&mut self, action: Action) {
-        match action {
-            Action::Quit => self.should_quit = true,
-            Action::SelectNext => self.select(1),
-            Action::SelectPrevious => self.select(-1),
-            Action::SelectFirst => self.selected = 0,
-            Action::SelectLast => self.selected = self.downloads.len().saturating_sub(1),
-        }
-    }
-
-    fn select(&mut self, delta: isize) {
-        if self.downloads.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let last = self.downloads.len() - 1;
-        self.selected = self.selected.saturating_add_signed(delta).min(last);
-    }
-
-    /// Replace the queue snapshot, keeping the selection in bounds.
-    pub fn set_downloads(&mut self, downloads: Vec<Download>) {
-        self.downloads = downloads;
-        if self.selected >= self.downloads.len() {
-            self.selected = self.downloads.len().saturating_sub(1);
+    /// Downloads matching the current filter, in queue order.
+    pub fn visible(&self) -> Vec<&Download> {
+        match &self.filter {
+            Some(filter) => {
+                let needle = filter.to_lowercase();
+                self.downloads
+                    .iter()
+                    .filter(|download| {
+                        download.name.to_lowercase().contains(&needle)
+                            || download.source.to_lowercase().contains(&needle)
+                    })
+                    .collect()
+            }
+            None => self.downloads.iter().collect(),
         }
     }
 
     pub fn selected_download(&self) -> Option<&Download> {
-        self.downloads.get(self.selected)
+        self.visible().get(self.selected).copied()
+    }
+
+    /// Replace the queue snapshot, keeping the selection in bounds and
+    /// following a just-moved download.
+    pub fn set_downloads(&mut self, downloads: Vec<Download>) {
+        self.downloads = downloads;
+        if let Some(follow) = self.follow.take() {
+            let position = self
+                .visible()
+                .iter()
+                .position(|download| download.id == follow);
+            if let Some(position) = position {
+                self.selected = position;
+            }
+        }
+        self.clamp_selection();
+    }
+
+    /// Handle one key press, returning an action for the event loop.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.normal_key(key),
+            Mode::Help => None,
+            Mode::ConfirmDelete => self.confirm_delete_key(key),
+            Mode::Add(buffer) => self.add_key(key, buffer),
+            Mode::Filter(buffer) => self.filter_key(key, buffer),
+        }
+    }
+
+    fn normal_key(&mut self, key: KeyEvent) -> Option<Command> {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.should_quit = true;
+                None
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.should_quit = true;
+                None
+            }
+            KeyCode::Char('a') => {
+                self.mode = Mode::Add(String::new());
+                None
+            }
+            KeyCode::Char('/') => {
+                self.mode = Mode::Filter(self.filter.clone().unwrap_or_default());
+                None
+            }
+            KeyCode::Char('?') => {
+                self.mode = Mode::Help;
+                None
+            }
+            KeyCode::Char('p') => self.toggle_pause(),
+            KeyCode::Char('d') => {
+                if self.selected_download().is_some() {
+                    self.mode = Mode::ConfirmDelete;
+                }
+                None
+            }
+            KeyCode::Char('J') => self.move_selected(Move::Down),
+            KeyCode::Char('K') => self.move_selected(Move::Up),
+            KeyCode::Char('g') => self.move_selected(Move::Top),
+            KeyCode::Char('G') => self.move_selected(Move::Bottom),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.select(1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.select(-1);
+                None
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                None
+            }
+            KeyCode::End => {
+                self.selected = self.visible().len().saturating_sub(1);
+                None
+            }
+            KeyCode::Enter => {
+                self.show_details = !self.show_details;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn add_key(&mut self, key: KeyEvent, buffer: String) -> Option<Command> {
+        match edit(key.code, buffer) {
+            Edited::Pending(buffer) => {
+                self.mode = Mode::Add(buffer);
+                None
+            }
+            Edited::Cancel => None,
+            Edited::Submit(source) => {
+                if source.trim().is_empty() {
+                    None
+                } else {
+                    Some(Command::Add { source })
+                }
+            }
+        }
+    }
+
+    fn filter_key(&mut self, key: KeyEvent, buffer: String) -> Option<Command> {
+        match edit(key.code, buffer) {
+            Edited::Pending(buffer) => {
+                self.filter = (!buffer.is_empty()).then(|| buffer.clone());
+                self.mode = Mode::Filter(buffer);
+                self.clamp_selection();
+                None
+            }
+            Edited::Cancel => {
+                self.filter = None;
+                self.clamp_selection();
+                None
+            }
+            Edited::Submit(buffer) => {
+                self.filter = (!buffer.is_empty()).then_some(buffer);
+                self.clamp_selection();
+                None
+            }
+        }
+    }
+
+    fn confirm_delete_key(&mut self, key: KeyEvent) -> Option<Command> {
+        let id = self.selected_download()?.id;
+        match key.code {
+            KeyCode::Char('y') => Some(Command::Remove {
+                id,
+                delete_files: false,
+            }),
+            KeyCode::Char('x') => Some(Command::Remove {
+                id,
+                delete_files: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn toggle_pause(&mut self) -> Option<Command> {
+        let download = self.selected_download()?;
+        match download.status {
+            Status::Downloading | Status::Queued => Some(Command::Pause {
+                id: Some(download.id),
+            }),
+            Status::Paused | Status::Error => Some(Command::Resume {
+                id: Some(download.id),
+            }),
+            Status::Completed => None,
+        }
+    }
+
+    fn move_selected(&mut self, direction: Move) -> Option<Command> {
+        let id = self.selected_download()?.id;
+        self.follow = Some(id);
+        Some(Command::Move { id, direction })
+    }
+
+    fn select(&mut self, delta: isize) {
+        let len = self.visible().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(len - 1);
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.visible().len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
+        }
     }
 }
 
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Result of editing an input buffer.
+enum Edited {
+    Pending(String),
+    Submit(String),
+    Cancel,
+}
+
+fn edit(code: KeyCode, mut buffer: String) -> Edited {
+    match code {
+        KeyCode::Enter => Edited::Submit(buffer),
+        KeyCode::Esc => Edited::Cancel,
+        KeyCode::Backspace => {
+            buffer.pop();
+            Edited::Pending(buffer)
+        }
+        KeyCode::Char(character) => {
+            buffer.push(character);
+            Edited::Pending(buffer)
+        }
+        _ => Edited::Pending(buffer),
     }
 }
 
@@ -149,8 +347,9 @@ async fn event_loop(
         tokio::select! {
             event = rx.recv() => match event {
                 Some(Event::Key(key)) => {
-                    if let Some(action) = action_for(key) {
-                        app.apply(action);
+                    if let Some(command) = app.handle_key(key) {
+                        execute(command, paths).await;
+                        refresh(app, paths).await;
                     }
                 }
                 Some(_) => {}
@@ -167,6 +366,21 @@ async fn event_loop(
             return Ok(());
         }
     }
+}
+
+async fn execute(command: Command, paths: &RuntimePaths) {
+    let request = match command {
+        Command::Add { source } => Request::Add {
+            source,
+            dir: None,
+            name: None,
+        },
+        Command::Pause { id } => Request::Pause { id },
+        Command::Resume { id } => Request::Resume { id },
+        Command::Move { id, direction } => Request::Move { id, direction },
+        Command::Remove { id, delete_files } => Request::Remove { id, delete_files },
+    };
+    let _ = ipc::call(&paths.socket, &request).await;
 }
 
 async fn refresh(app: &mut App, paths: &RuntimePaths) {
@@ -187,17 +401,17 @@ async fn refresh(app: &mut App, paths: &RuntimePaths) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::{DownloadKind, Status};
+    use crate::core::types::DownloadKind;
     use std::path::PathBuf;
 
-    fn download(id: i64) -> Download {
+    fn download(id: i64, name: &str, status: Status) -> Download {
         Download {
             id,
             kind: DownloadKind::Http,
-            source: format!("http://example.com/{id}"),
-            name: format!("file-{id}"),
+            source: format!("http://example.com/{name}"),
+            name: name.to_owned(),
             dir: PathBuf::from("/tmp"),
-            status: Status::Queued,
+            status,
             queue_pos: id,
             total_bytes: Some(100),
             done_bytes: 0,
@@ -207,65 +421,188 @@ mod tests {
         }
     }
 
-    #[test]
-    fn maps_keys_to_actions() {
-        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
-        assert_eq!(action_for(key(KeyCode::Char('q'))), Some(Action::Quit));
-        assert_eq!(action_for(key(KeyCode::Esc)), Some(Action::Quit));
-        assert_eq!(
-            action_for(key(KeyCode::Char('j'))),
-            Some(Action::SelectNext)
-        );
-        assert_eq!(action_for(key(KeyCode::Down)), Some(Action::SelectNext));
-        assert_eq!(
-            action_for(key(KeyCode::Char('k'))),
-            Some(Action::SelectPrevious)
-        );
-        assert_eq!(action_for(key(KeyCode::Home)), Some(Action::SelectFirst));
-        assert_eq!(action_for(key(KeyCode::End)), Some(Action::SelectLast));
-        assert_eq!(action_for(key(KeyCode::Char('z'))), None);
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn app_with(downloads: Vec<Download>) -> App {
+        let mut app = App::new();
+        app.set_downloads(downloads);
+        app
     }
 
     #[test]
     fn ignores_key_releases() {
-        let mut key = KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
-        key.kind = KeyEventKind::Release;
-        assert_eq!(action_for(key), None);
+        let mut app = App::new();
+        let mut event = key(KeyCode::Char('q'));
+        event.kind = KeyEventKind::Release;
+        assert_eq!(app.handle_key(event), None);
+        assert!(!app.should_quit);
     }
 
     #[test]
-    fn selection_stays_in_bounds() {
+    fn q_quits_and_esc_quits() {
         let mut app = App::new();
-        app.set_downloads(vec![download(1), download(2), download(3)]);
-
-        app.apply(Action::SelectPrevious);
-        assert_eq!(app.selected, 0);
-        for _ in 0..10 {
-            app.apply(Action::SelectNext);
-        }
-        assert_eq!(app.selected, 2);
-        app.apply(Action::SelectFirst);
-        assert_eq!(app.selected, 0);
-        app.apply(Action::SelectLast);
-        assert_eq!(app.selected, 2);
-    }
-
-    #[test]
-    fn shrinking_the_queue_clamps_the_selection() {
-        let mut app = App::new();
-        app.set_downloads(vec![download(1), download(2), download(3)]);
-        app.apply(Action::SelectLast);
-        app.set_downloads(vec![download(1)]);
-        assert_eq!(app.selected, 0);
-        app.set_downloads(Vec::new());
-        assert_eq!(app.selected, 0);
-        assert!(app.selected_download().is_none());
-    }
-
-    #[test]
-    fn quitting_sets_the_flag() {
-        let mut app = App::new();
-        app.apply(Action::Quit);
+        app.handle_key(key(KeyCode::Char('q')));
         assert!(app.should_quit);
+
+        let mut app = App::new();
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn navigates_the_visible_list() {
+        let mut app = app_with(vec![
+            download(1, "a", Status::Queued),
+            download(2, "b", Status::Queued),
+            download(3, "c", Status::Queued),
+        ]);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected, 1);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected, 0);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.selected, 2);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected, 2, "selection must not run past the end");
+    }
+
+    #[test]
+    fn add_mode_collects_text_and_submits() {
+        let mut app = App::new();
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.mode, Mode::Add(String::new()));
+
+        for character in "https://example.com/f.bin".chars() {
+            app.handle_key(key(KeyCode::Char(character)));
+        }
+        let command = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            command,
+            Some(Command::Add {
+                source: "https://example.com/f.bin".to_owned()
+            })
+        );
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn add_mode_cancels_on_escape() {
+        let mut app = App::new();
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn filter_narrows_the_visible_list() {
+        let mut app = app_with(vec![
+            download(1, "alpha.bin", Status::Queued),
+            download(2, "beta.bin", Status::Queued),
+        ]);
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.selected_download().map(|download| download.id), Some(2));
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.filter.as_deref(), Some("be"));
+
+        // Escape clears the filter.
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.filter, None);
+        assert_eq!(app.visible().len(), 2);
+    }
+
+    #[test]
+    fn p_pauses_or_resumes_by_status() {
+        let mut app = app_with(vec![download(1, "a", Status::Downloading)]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('p'))),
+            Some(Command::Pause { id: Some(1) })
+        );
+
+        let mut app = app_with(vec![download(1, "a", Status::Paused)]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('p'))),
+            Some(Command::Resume { id: Some(1) })
+        );
+
+        let mut app = app_with(vec![download(1, "a", Status::Completed)]);
+        assert_eq!(app.handle_key(key(KeyCode::Char('p'))), None);
+    }
+
+    #[test]
+    fn reorder_commands_keep_the_item_selected() {
+        let mut app = app_with(vec![
+            download(1, "a", Status::Queued),
+            download(2, "b", Status::Queued),
+            download(3, "c", Status::Queued),
+        ]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('J'))),
+            Some(Command::Move {
+                id: 1,
+                direction: Move::Down
+            })
+        );
+        // The daemon reorders; the refresh keeps the moved item selected.
+        app.set_downloads(vec![
+            download(2, "b", Status::Queued),
+            download(1, "a", Status::Queued),
+            download(3, "c", Status::Queued),
+        ]);
+        assert_eq!(app.selected_download().map(|download| download.id), Some(1));
+    }
+
+    #[test]
+    fn delete_asks_for_confirmation() {
+        let mut app = app_with(vec![download(7, "a", Status::Queued)]);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            Some(Command::Remove {
+                id: 7,
+                delete_files: false
+            })
+        );
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('x'))),
+            Some(Command::Remove {
+                id: 7,
+                delete_files: true
+            })
+        );
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn enter_toggles_the_details_pane() {
+        let mut app = App::new();
+        assert!(app.show_details);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.show_details);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.show_details);
+    }
+
+    #[test]
+    fn help_closes_on_any_key() {
+        let mut app = App::new();
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.mode, Mode::Help);
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.mode, Mode::Normal);
     }
 }
