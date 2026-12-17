@@ -1,6 +1,6 @@
 [package]
 name = "dlm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A terminal download manager with segmented, resumable HTTP(S) downloads and a persistent queue"
 repository = "https://github.com/wrkean/dlm"
