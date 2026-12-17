@@ -22,12 +22,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,8 +37,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package (unix)
-        if: runner.os != 'Windows'
+      - name: Package
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -50,18 +47,6 @@ jobs:
           cp README.md "dist/README.md"
           tar -C dist -czf "dist/${name}.tar.gz" dlm README.md
           rm "dist/dlm" "dist/README.md"
-
-      - name: Package (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $name = "dlm-v$version-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/dlm.exe" "dist/dlm.exe"
-          Copy-Item README.md "dist/README.md"
-          Compress-Archive -Path "dist/dlm.exe", "dist/README.md" -DestinationPath "dist/$name.zip"
-          Remove-Item "dist/dlm.exe", "dist/README.md"
 
       - uses: actions/upload-artifact@v4
         with:

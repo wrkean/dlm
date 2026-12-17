@@ -11,9 +11,9 @@ planned (see `SPEC.md`) but not implemented yet.
 ## Install
 
 Prebuilt binaries are published on every
-[release](https://github.com/wrkean/dlm/releases) for Linux (x86_64, aarch64),
-macOS (Intel and Apple Silicon) and Windows (x86_64). No Rust toolchain is
-needed.
+[release](https://github.com/wrkean/dlm/releases) for Linux (x86_64, aarch64)
+and macOS (Intel and Apple Silicon). No Rust toolchain is needed. Windows is
+not supported yet: the daemon communicates over a Unix socket.
 
 ### Linux / macOS
 
@@ -25,12 +25,6 @@ Installs to `~/.local/bin`. Override with `DLM_INSTALL_DIR`, or pin a release
 with `DLM_VERSION=0.1.0`. On minimal Linux systems, use a glibc-based distro
 (Ubuntu 22.04 or newer, Debian 12 or newer); the prebuilt binary links against
 glibc.
-
-### Windows
-
-Download `dlm-v<version>-x86_64-pc-windows-msvc.zip` from the
-[releases page](https://github.com/wrkean/dlm/releases), extract `dlm.exe`, and
-put it somewhere on your `PATH`.
 
 ### From source
 
