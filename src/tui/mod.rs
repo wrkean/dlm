@@ -63,6 +63,12 @@ pub enum Mode {
     ConfirmDelete,
     /// Help overlay is open.
     Help,
+    /// Read-only viewer for a download's log.
+    LogView {
+        path: PathBuf,
+        lines: Vec<String>,
+        scroll: usize,
+    },
 }
 
 /// A side effect the UI asks the event loop to perform.
@@ -109,6 +115,10 @@ pub enum Command {
     },
     /// Open the download's completion script in `$EDITOR`.
     EditHook {
+        id: i64,
+    },
+    /// Show the download's log in a read-only viewer.
+    ViewLog {
         id: i64,
     },
 }
@@ -276,6 +286,11 @@ impl App {
                 script,
                 name,
             } => self.name_new_hook_key(key, source, script, name),
+            Mode::LogView {
+                path,
+                lines,
+                scroll,
+            } => self.log_view_key(key, path, lines, scroll),
         }
     }
 
@@ -330,6 +345,11 @@ impl App {
         }
         if self.keymap.matches(Action::Hook, key) {
             return self.hook_key();
+        }
+        if self.keymap.matches(Action::Log, key) {
+            return self
+                .selected_download()
+                .map(|download| Command::ViewLog { id: download.id });
         }
         if self.keymap.matches(Action::MoveDown, key) {
             return self.move_selected(Move::Down);
@@ -607,6 +627,34 @@ impl App {
         }
     }
 
+    /// Scroll or close the log viewer. `q`/Esc leave it without quitting the app.
+    fn log_view_key(
+        &mut self,
+        key: KeyEvent,
+        path: PathBuf,
+        lines: Vec<String>,
+        scroll: usize,
+    ) -> Option<Command> {
+        const PAGE: usize = 10;
+        let last = lines.len().saturating_sub(1);
+        let next = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return None,
+            KeyCode::Down | KeyCode::Char('j') => (scroll + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+            KeyCode::PageDown => (scroll + PAGE).min(last),
+            KeyCode::PageUp => scroll.saturating_sub(PAGE),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => last,
+            _ => scroll,
+        };
+        self.mode = Mode::LogView {
+            path,
+            lines,
+            scroll: next,
+        };
+        None
+    }
+
     fn toggle_pause(&mut self) -> Option<Command> {
         let download = self.selected_download()?;
         match download.status {
@@ -750,6 +798,9 @@ async fn event_loop(
                                 }
                                 refresh(app, paths).await;
                             }
+                            Command::ViewLog { id } => {
+                                open_log(app, paths, id).await;
+                            }
                             Command::EditNewHook { source } => {
                                 match edit_pending_hook(terminal, paths, config).await {
                                     Ok(Some(script)) => {
@@ -873,6 +924,8 @@ async fn execute(command: Command, paths: &RuntimePaths) {
         | Command::SaveHookAndAdd { .. } => {
             return;
         }
+        // Handled by the event loop, which reads the log from disk.
+        Command::ViewLog { .. } => return,
         Command::Add { source, hook } => Request::Add {
             source,
             dir: None,
@@ -997,7 +1050,7 @@ async fn edit_hook(
             "#!/bin/sh\n\
              # Runs when download #{id} completes.\n\
              # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
-             # Output is appended to {id}.log next to this script.\n\
+             # Output is appended to the download's log.\n\
              # Add no commands to detach the hook.\n\n"
         );
         tokio::fs::write(&file, template)
@@ -1060,7 +1113,7 @@ async fn edit_saved_hook(
         let template = "#!/bin/sh\n\
                         # Runs when the download completes.\n\
                         # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
-                        # Output is appended to the .log next to this script.\n\n";
+                        # Output is appended to the download's log.\n\n";
         tokio::fs::write(&file, template)
             .await
             .map_err(|error| format!("write hook script: {error}"))?;
@@ -1094,7 +1147,7 @@ async fn edit_pending_hook(
     let template = "#!/bin/sh\n\
                     # Runs when the download completes.\n\
                     # $1 is the downloaded file; DLM_FILE, DLM_NAME and DLM_DIR are set.\n\
-                    # Output is appended to the .log next to this script.\n\n";
+                    # Output is appended to the download's log.\n\n";
     tokio::fs::write(&file, template)
         .await
         .map_err(|error| format!("write hook script: {error}"))?;
@@ -1132,6 +1185,27 @@ async fn refresh(app: &mut App, paths: &RuntimePaths) {
     match fetch_snapshot(paths).await {
         Ok(snapshot) => app.apply_snapshot(snapshot),
         Err(message) => app.message = Some(message),
+    }
+}
+
+/// Read the selected download's log into the viewer.
+async fn open_log(app: &mut App, paths: &RuntimePaths, id: i64) {
+    let Some(download) = app.downloads.iter().find(|download| download.id == id) else {
+        return;
+    };
+    let path = crate::core::logs::log_path(&paths.logs_dir(), &download.name, &download.created_at);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(contents) => {
+            app.mode = Mode::LogView {
+                path,
+                lines: contents.lines().map(str::to_owned).collect(),
+                scroll: 0,
+            };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            app.message = Some(format!("no log yet for #{id} ({})", path.display()));
+        }
+        Err(error) => app.message = Some(format!("read log: {error}")),
     }
 }
 
@@ -1674,6 +1748,41 @@ mod tests {
         };
         app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::SaveHookPrompt { .. }));
+    }
+
+    #[test]
+    fn l_opens_the_selected_download_log() {
+        let mut app = app_with(vec![download(7, "file.zip", Status::Completed)]);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('l'))),
+            Some(Command::ViewLog { id: 7 })
+        );
+
+        let mut empty = App::new();
+        assert_eq!(empty.handle_key(key(KeyCode::Char('l'))), None);
+    }
+
+    #[test]
+    fn log_view_scrolls_and_closes_without_quitting() {
+        let mut app = App::new();
+        app.mode = Mode::LogView {
+            path: PathBuf::from("/tmp/file.log"),
+            lines: (0..30).map(|index| format!("line {index}")).collect(),
+            scroll: 0,
+        };
+
+        app.handle_key(key(KeyCode::Char('j')));
+        assert!(matches!(app.mode, Mode::LogView { scroll: 1, .. }));
+        app.handle_key(key(KeyCode::PageDown));
+        assert!(matches!(app.mode, Mode::LogView { scroll: 11, .. }));
+        app.handle_key(key(KeyCode::End));
+        assert!(matches!(app.mode, Mode::LogView { scroll: 29, .. }));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert!(matches!(app.mode, Mode::LogView { scroll: 0, .. }));
+
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.should_quit, "closing the log must not quit the app");
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub enum Action {
     Pause,
     Delete,
     Hook,
+    Log,
     MoveDown,
     MoveUp,
     MoveTop,
@@ -123,6 +124,7 @@ impl Default for Keymap {
         bindings.insert(Action::Pause, parse_all(&["p"]));
         bindings.insert(Action::Delete, parse_all(&["d"]));
         bindings.insert(Action::Hook, parse_all(&["h"]));
+        bindings.insert(Action::Log, parse_all(&["l"]));
         bindings.insert(Action::MoveDown, parse_all(&["J"]));
         bindings.insert(Action::MoveUp, parse_all(&["K"]));
         bindings.insert(Action::MoveTop, parse_all(&["g"]));
@@ -151,6 +153,7 @@ impl Keymap {
             (Action::Pause, &config.pause),
             (Action::Delete, &config.delete),
             (Action::Hook, &config.hook),
+            (Action::Log, &config.log),
             (Action::MoveDown, &config.move_down),
             (Action::MoveUp, &config.move_up),
             (Action::MoveTop, &config.move_top),
@@ -235,6 +238,7 @@ mod tests {
         assert!(keymap.matches(Action::MoveTop, key(KeyCode::Char('g'))));
         assert!(keymap.matches(Action::MoveBottom, key(KeyCode::Char('G'))));
         assert!(keymap.matches(Action::Down, key(KeyCode::Down)));
+        assert!(keymap.matches(Action::Log, key(KeyCode::Char('l'))));
         assert!(!keymap.matches(Action::Quit, key(KeyCode::Char('c'))));
     }
 

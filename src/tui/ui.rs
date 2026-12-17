@@ -41,6 +41,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
             draw_save_hook(frame, script, &app.theme, frame.area())
         }
         Mode::NameNewHook { name, .. } => draw_name_hook(frame, name, frame.area()),
+        Mode::LogView {
+            path,
+            lines,
+            scroll,
+        } => draw_log(frame, path, lines, *scroll, &app.theme, frame.area()),
         _ => {}
     }
 }
@@ -166,7 +171,7 @@ fn footer_text(app: &App) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     match &app.mode {
         Mode::Normal => spans.push(Span::raw(
-            "a add · p pause/resume · d delete · h hook · J/K, g/G reorder · / filter · ? help · q quit",
+            "a add · p pause/resume · d delete · h hook · l log · J/K, g/G reorder · / filter · ? help · q quit",
         )),
         Mode::Add(buffer) => {
             spans.push(Span::raw(format!("add: {buffer}_    ")));
@@ -220,6 +225,11 @@ fn footer_text(app: &App) -> Line<'static> {
             ));
         }
         Mode::Help => spans.push(Span::raw("any key: close help")),
+        Mode::LogView { .. } => {
+            spans.push(Span::raw(
+                "j/k: scroll · PgUp/PgDn: page · g/G: top/bottom · q/Esc: close",
+            ));
+        }
     }
     if let Some(message) = &app.message {
         spans.push(Span::raw(format!("    {message}")));
@@ -332,13 +342,14 @@ fn draw_name_hook(frame: &mut Frame, name: &str, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 46, 12);
+    let popup = centered(area, 46, 15);
     frame.render_widget(Clear, popup);
     let lines = [
         "a       add a download",
         "p       pause / resume",
         "d       delete (confirm)",
         "h       edit completion hook",
+        "l       view download log",
         "J / K   move down / up",
         "g / G   move to top / bottom",
         "j / k   select next / previous",
@@ -351,6 +362,35 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let paragraph = Paragraph::new(lines.join("\n"))
         .block(Block::default().borders(Borders::ALL).title("Keys"))
         .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
+}
+
+/// Read-only log viewer with a scroll offset in lines.
+fn draw_log(
+    frame: &mut Frame,
+    path: &Path,
+    lines: &[String],
+    scroll: usize,
+    theme: &Theme,
+    area: Rect,
+) {
+    let popup = centered(area, 100, 30);
+    frame.render_widget(Clear, popup);
+    let title = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let text: Vec<Line> = if lines.is_empty() {
+        vec![Line::from("(empty log)")]
+    } else {
+        lines.iter().map(|line| Line::from(line.clone())).collect()
+    };
+    let paragraph =
+        Paragraph::new(text)
+            .block(Block::default().borders(Borders::ALL).title(
+                Line::from(format!("Log: {title}")).style(Style::default().fg(theme.accent)),
+            ))
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0));
     frame.render_widget(paragraph, popup);
 }
 

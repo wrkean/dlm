@@ -48,7 +48,7 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let shutdown = Arc::new(Notify::new());
     let started = Instant::now();
-    let scheduler = Scheduler::new(Arc::clone(&store), Arc::clone(&config));
+    let scheduler = Scheduler::new(Arc::clone(&store), Arc::clone(&config), paths.logs_dir());
     scheduler.requeue_interrupted();
     scheduler.pump();
     let wake = scheduler.wake();

@@ -350,6 +350,62 @@ async fn runs_the_completion_hook_with_the_final_path() {
 }
 
 #[tokio::test]
+async fn writes_a_named_download_log_with_hook_output() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = RuntimePaths::in_dir(&dir.path().join("state"));
+    let handle = start_daemon(config(dir.path(), 1), paths.clone()).await;
+
+    let script = dir.path().join("hook.sh");
+    std::fs::write(&script, "#!/bin/sh\necho \"hook says $1\"\n").expect("script");
+
+    let id = match call(
+        &paths.socket,
+        &Request::Add {
+            source: format!("{base}/named"),
+            dir: None,
+            name: None,
+            hook: Some(script.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    {
+        Response::Added { download } => download.id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    wait_status(&paths.socket, id, Status::Completed).await;
+
+    let logs_dir = paths.logs_dir();
+    let mut log = None;
+    for _ in 0..200 {
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            log = entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("real-name-") && name.ends_with(".log"))
+            });
+        }
+        if log
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|contents| contents.contains("hook says"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let log = log.expect("log named after the downloaded file");
+    let contents = std::fs::read_to_string(&log).expect("read log");
+    assert!(contents.contains("started:"), "{contents}");
+    assert!(contents.contains("completed:"), "{contents}");
+    assert!(contents.contains("hook says"), "{contents}");
+    assert!(contents.contains("real-name.bin"), "{contents}");
+
+    stop(&paths.socket, handle).await;
+}
+
+#[tokio::test]
 async fn resumes_the_queue_after_a_daemon_restart() {
     let base = serve().await;
     let dir = tempfile::tempdir().expect("temp dir");

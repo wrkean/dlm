@@ -9,6 +9,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::config::Config;
 use crate::core::http::{self, HttpError, ProgressFn};
+use crate::core::logs;
 use crate::core::store::{Store, StoreError};
 use crate::core::types::{Download, Status};
 
@@ -18,17 +19,20 @@ pub struct Scheduler {
     store: Arc<Mutex<Store>>,
     config: Arc<Config>,
     client: reqwest::Client,
+    /// Directory where per-download logs are written.
+    logs_dir: PathBuf,
     /// Running downloads and their cancellation channels.
     active: Arc<Mutex<HashMap<i64, watch::Sender<()>>>>,
     wake: Arc<Notify>,
 }
 
 impl Scheduler {
-    pub fn new(store: Arc<Mutex<Store>>, config: Arc<Config>) -> Self {
+    pub fn new(store: Arc<Mutex<Store>>, config: Arc<Config>, logs_dir: PathBuf) -> Self {
         Self {
             store,
             config,
             client: reqwest::Client::new(),
+            logs_dir,
             active: Arc::new(Mutex::new(HashMap::new())),
             wake: Arc::new(Notify::new()),
         }
@@ -102,6 +106,7 @@ impl Scheduler {
             store: Arc::clone(&self.store),
             config: Arc::clone(&self.config),
             client: self.client.clone(),
+            logs_dir: self.logs_dir.clone(),
             active: Arc::clone(&self.active),
             wake: Arc::clone(&self.wake),
         };
@@ -178,6 +183,7 @@ struct DownloadJob {
     store: Arc<Mutex<Store>>,
     config: Arc<Config>,
     client: reqwest::Client,
+    logs_dir: PathBuf,
     active: Arc<Mutex<HashMap<i64, watch::Sender<()>>>>,
     wake: Arc<Notify>,
 }
@@ -196,10 +202,27 @@ enum TransferError {
 impl DownloadJob {
     async fn run(self, download: Download, mut cancel: watch::Receiver<()>) {
         let id = download.id;
+        let log_path = logs::log_path(&self.logs_dir, &download.name, &download.created_at);
+        log_event(
+            &log_path,
+            &format!(
+                "started: {} -> {}",
+                download.source,
+                download.dir.join(&download.name).display()
+            ),
+        );
+
         let result = tokio::select! {
             result = self.transfer(&download) => Some(result),
             _ = cancel.changed() => None,
         };
+
+        if result.is_none() {
+            log_event(
+                &log_path,
+                "stopped before completion (paused or daemon shutdown)",
+            );
+        }
 
         if let Some(result) = result
             && let Ok(store) = self.store.lock()
@@ -213,10 +236,22 @@ impl DownloadJob {
                     if let Some(total) = total {
                         let _ = store.set_progress(id, total, Some(total));
                     }
+                    let final_log =
+                        logs::log_path(&self.logs_dir, &current.name, &current.created_at);
+                    move_log(&log_path, &final_log);
+                    log_event(
+                        &final_log,
+                        &format!(
+                            "completed: {} ({} bytes)",
+                            final_path.display(),
+                            total.unwrap_or(current.done_bytes)
+                        ),
+                    );
                     drop(store);
-                    run_hook(&current, &final_path);
+                    run_hook(&current, &final_path, &final_log);
                 }
                 Err(error) => {
+                    log_event(&log_path, &format!("error: {error}"));
                     let _ = store.set_status(id, Status::Error, Some(&error.to_string()));
                 }
             }
@@ -314,8 +349,9 @@ impl DownloadJob {
 /// Run a download's completion hook, detached, with the final file path.
 ///
 /// Executable scripts run directly; anything else goes through `sh`. The
-/// child is reaped by a background task so it never becomes a zombie.
-fn run_hook(download: &Download, file: &Path) {
+/// child is reaped by a background task so it never becomes a zombie. Its
+/// output is appended to the download's log.
+fn run_hook(download: &Download, file: &Path, log_path: &Path) {
     let Some(hook) = download.hook.as_deref() else {
         return;
     };
@@ -335,12 +371,12 @@ fn run_hook(download: &Download, file: &Path) {
         .env("DLM_DIR", &download.dir)
         .stdin(std::process::Stdio::null());
 
-    // Keep hook output for debugging: <hook>.log next to the script.
-    let log_path = hook.with_extension("log");
+    // Hook output goes to the same log as the download's own events.
+    log_event(log_path, &format!("running hook {}", hook.display()));
     let (stdout, stderr) = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)
+        .open(log_path)
     {
         Ok(file) => match file.try_clone() {
             Ok(clone) => (
@@ -355,12 +391,37 @@ fn run_hook(download: &Download, file: &Path) {
 
     match command.spawn() {
         Ok(mut child) => {
+            let log_path = log_path.to_path_buf();
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                let message = match child.wait().await {
+                    Ok(status) => format!("hook exited with {status}"),
+                    Err(error) => format!("hook wait failed: {error}"),
+                };
+                log_event(&log_path, &message);
             });
         }
-        Err(error) => eprintln!("hook for #{} failed to start: {error}", download.id),
+        Err(error) => {
+            log_event(log_path, &format!("hook failed to start: {error}"));
+            eprintln!("hook for #{} failed to start: {error}", download.id);
+        }
     }
+}
+
+/// Append a timestamped event to a log, ignoring write failures.
+fn log_event(path: &Path, message: &str) {
+    let line = format!("[dlm] {} {message}\n", logs::now());
+    let _ = logs::append(path, &line);
+}
+
+/// Move a log when the download's final name differs from its initial one.
+fn move_log(from: &Path, to: &Path) {
+    if from == to || !from.exists() {
+        return;
+    }
+    if let Some(parent) = to.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::rename(from, to);
 }
 
 fn is_executable(path: &Path) -> bool {

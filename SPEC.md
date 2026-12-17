@@ -37,6 +37,8 @@ v1 keymap (TUI):
 | `a` | add download (prompt for URL or magnet) |
 | `p` | pause / resume selected |
 | `d` | delete selected (confirm; files kept by default) |
+| `h` | edit the selected download's completion hook |
+| `l` | view the selected download's log |
 | `J` / `K` | move selected down / up in the queue |
 | `g` / `G` | move selected to top / bottom |
 | `Enter` | details pane for selected download |
@@ -58,6 +60,21 @@ The script runs as the daemon's user, so only attach trusted scripts.
 The editor used to write hooks (`$EDITOR`, default `nano`) must block until the
 file is closed. Terminal editors do; GUI editors usually need a wait flag such
 as `code -w` or `subl -w`.
+
+## Download Logs
+
+Every transfer writes a log under `~/.local/share/dlm/logs/`. The file is named
+after the downloaded file without its extension, plus the download's creation
+timestamp: `<stem>-YYYY-MM-DD_HH-MM-SS.log`. The timestamp comes from the
+download's stable `created_at`, so resumed transfers append to the same file;
+when the server supplies a different filename, the log is renamed to match.
+
+Logs contain the start, completion or error of the transfer with timestamps,
+and the output of the completion hook (stdout and stderr), replacing the old
+`<hook>.log` files next to hook scripts. `dlm` has no log subcommand: CLI users
+read the files directly from the logs directory. In the TUI, highlight a
+download and press `l` to open a scrollable, read-only viewer (`j`/`k`,
+`PgUp`/`PgDn`, `g`/`G`, `q`/`Esc` to close).
 
 ## Tech Stack
 
@@ -150,6 +167,7 @@ Runtime paths (XDG):
 ~/.config/dlm/config.toml     → configuration
 ~/.local/share/dlm/dlm.db     → queue, segments, history
 ~/.local/share/dlm/socket     → daemon IPC socket
+~/.local/share/dlm/logs/      → per-download logs
 ~/Downloads                  → default download directory
 ```
 

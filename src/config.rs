@@ -76,6 +76,7 @@ pub struct Keys {
     pub pause: Option<Vec<String>>,
     pub delete: Option<Vec<String>>,
     pub hook: Option<Vec<String>>,
+    pub log: Option<Vec<String>>,
     pub move_down: Option<Vec<String>>,
     pub move_up: Option<Vec<String>>,
     pub move_top: Option<Vec<String>>,
@@ -187,6 +188,7 @@ seed = {seed}
 # Rebind normal-mode keys (action = [key specs]).
 # [keys]
 # down = [\"j\", \"down\"]
+# log = [\"l\"]
 # quit = [\"q\", \"esc\"]
 ",
         download_dir = toml_string(&config.download_dir.to_string_lossy()),
@@ -296,6 +298,14 @@ impl RuntimePaths {
     /// Directory holding hooks explicitly saved for reuse.
     pub fn saved_hooks_dir(&self) -> PathBuf {
         self.hooks_dir().join("saved")
+    }
+
+    /// Directory holding per-download logs.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.database
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("logs")
     }
 }
 
