@@ -2,6 +2,20 @@
 name = "dlm"
 version = "0.1.0"
 edition = "2024"
+description = "A terminal download manager with segmented, resumable HTTP(S) downloads and a persistent queue"
+repository = "https://github.com/wrkean/dlm"
+homepage = "https://github.com/wrkean/dlm"
+readme = "README.md"
+keywords = ["download", "tui", "cli", "http"]
+categories = ["command-line-utilities"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 anyhow = "1.0.105"
