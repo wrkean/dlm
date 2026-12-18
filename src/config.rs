@@ -23,6 +23,8 @@ pub struct Config {
     pub listen_port: u16,
     /// Keep seeding completed torrents.
     pub seed: bool,
+    /// Show a tray icon while the daemon runs (Linux desktops).
+    pub tray: bool,
     /// Editor for writing hooks; falls back to `$EDITOR`, then `nano`.
     pub editor: Option<String>,
     /// TUI colors.
@@ -39,6 +41,7 @@ impl Default for Config {
             connections_per_download: 8,
             listen_port: 0,
             seed: false,
+            tray: true,
             editor: None,
             theme: Theme::default(),
             keys: Keys::default(),
@@ -172,6 +175,9 @@ listen_port = {listen_port}
 # Keep seeding finished torrents.
 seed = {seed}
 
+# Show a tray icon while the daemon runs (Linux desktops).
+tray = {tray}
+
 # Editor used to write completion hooks.
 # Falls back to $EDITOR, then nano. GUI editors need a wait flag:
 # editor = \"code -w\"
@@ -196,6 +202,7 @@ seed = {seed}
         connections_per_download = config.connections_per_download,
         listen_port = config.listen_port,
         seed = config.seed,
+        tray = config.tray,
     )
 }
 
@@ -360,6 +367,7 @@ mod tests {
         assert_eq!(config.connections_per_download, 8);
         assert_eq!(config.listen_port, 0);
         assert!(!config.seed);
+        assert!(config.tray);
         assert_eq!(config.editor, None);
         assert!(config.download_dir.ends_with("Downloads"));
     }
@@ -399,7 +407,14 @@ mod tests {
         );
         assert_eq!(parsed.listen_port, defaults.listen_port);
         assert_eq!(parsed.seed, defaults.seed);
+        assert_eq!(parsed.tray, defaults.tray);
         assert_eq!(parsed.editor, defaults.editor);
+    }
+
+    #[test]
+    fn tray_can_be_disabled() {
+        let config: Config = toml::from_str("tray = false").expect("valid toml");
+        assert!(!config.tray);
     }
 
     #[test]

@@ -53,6 +53,31 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
     scheduler.pump();
     let wake = scheduler.wake();
 
+    #[cfg(target_os = "linux")]
+    let tray = if config.tray {
+        crate::tray::spawn(scheduler.clone(), Arc::clone(&shutdown)).await
+    } else {
+        None
+    };
+    // Keeps the tray summary in step with transfers running in the background.
+    #[cfg(target_os = "linux")]
+    let tray_refresh = tray.as_ref().map(|tray| {
+        let tray = tray.clone();
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let downloads = store
+                    .lock()
+                    .map(|store| store.list().unwrap_or_default())
+                    .unwrap_or_default();
+                tray.refresh(&downloads).await;
+            }
+        })
+    });
+
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -75,6 +100,15 @@ pub async fn run(config: Config, paths: RuntimePaths) -> anyhow::Result<()> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(refresh) = tray_refresh {
+            refresh.abort();
+        }
+        if let Some(tray) = tray {
+            tray.shutdown().await;
+        }
+    }
     scheduler.cancel_all().await;
     drop(listener);
     let _ = std::fs::remove_file(&paths.socket);

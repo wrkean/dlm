@@ -11,6 +11,21 @@ use dlm::core::types::{Download, Status};
 use dlm::daemon;
 use dlm::ipc::{self, DaemonStatus, Request, Response};
 
+/// Config for in-process daemons: no tray icon during tests.
+fn test_config() -> Config {
+    Config {
+        tray: false,
+        ..Config::default()
+    }
+}
+
+/// Keep subprocess daemons from registering a tray icon on the test machine.
+fn write_test_config(xdg_config_home: &Path) {
+    let config_dir = xdg_config_home.join("dlm");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("config.toml"), "tray = false\n").expect("config");
+}
+
 async fn wait_until_running(socket: &Path) {
     for _ in 0..200 {
         if ipc::is_running(socket).await {
@@ -32,7 +47,7 @@ async fn shutdown(socket: &Path) {
 async fn daemon_serves_requests_and_persists_across_restart() {
     let dir = tempfile::tempdir().expect("temp dir");
     let paths = RuntimePaths::in_dir(dir.path());
-    let config = Config::default();
+    let config = test_config();
 
     let handle = tokio::spawn(daemon::run(config.clone(), paths.clone()));
     wait_until_running(&paths.socket).await;
@@ -99,7 +114,7 @@ async fn daemon_serves_requests_and_persists_across_restart() {
 async fn second_daemon_exits_cleanly_via_lock() {
     let dir = tempfile::tempdir().expect("temp dir");
     let paths = RuntimePaths::in_dir(dir.path());
-    let config = Config::default();
+    let config = test_config();
 
     let handle = tokio::spawn(daemon::run(config.clone(), paths.clone()));
     wait_until_running(&paths.socket).await;
@@ -119,7 +134,7 @@ async fn stale_socket_is_replaced() {
     let paths = RuntimePaths::in_dir(dir.path());
     std::fs::write(&paths.socket, b"stale").expect("stale socket file");
 
-    let handle = tokio::spawn(daemon::run(Config::default(), paths.clone()));
+    let handle = tokio::spawn(daemon::run(test_config(), paths.clone()));
     wait_until_running(&paths.socket).await;
 
     shutdown(&paths.socket).await;
@@ -131,6 +146,7 @@ async fn cli_auto_spawns_the_daemon_and_emits_json() {
     let dir = tempfile::tempdir().expect("temp dir");
     let bin = env!("CARGO_BIN_EXE_dlm");
     let paths = RuntimePaths::in_dir(&dir.path().join("dlm"));
+    write_test_config(dir.path());
 
     let output = std::process::Command::new(bin)
         .args(["add", "http://127.0.0.1:1/cli.bin"])
@@ -233,6 +249,7 @@ async fn cli_output_file_sets_the_download_destination() {
     let dir = tempfile::tempdir().expect("temp dir");
     let bin = env!("CARGO_BIN_EXE_dlm");
     let output_path = dir.path().join("nested/custom.bin");
+    write_test_config(dir.path());
 
     let output = std::process::Command::new(bin)
         .args([

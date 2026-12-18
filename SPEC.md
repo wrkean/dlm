@@ -11,6 +11,7 @@ to the command line:
 - Segmented, multi-connection HTTP(S) downloads with resume.
 - Torrent support (`.torrent` files and magnet links).
 - A persistent download queue whose order the user controls by hand.
+- A desktop tray icon (Linux) so the daemon is visible from the taskbar.
 
 The TUI is the default experience; scriptable subcommands drive the same core.
 
@@ -76,6 +77,28 @@ read the files directly from the logs directory. In the TUI, highlight a
 download and press `l` to open a scrollable, read-only viewer (`j`/`k`,
 `PgUp`/`PgDn`, `g`/`G`, `q`/`Esc` to close).
 
+## Desktop Tray
+
+On Linux the daemon exposes a StatusNotifierItem (tray icon), so `dlm` appears
+in the taskbar like a GUI download manager. The tray belongs to the daemon, not
+the TUI: it is present whenever downloads can run, and quitting the TUI leaves
+it untouched.
+
+The icon's tooltip shows aggregate state (active downloads, overall percent,
+queued and paused counts). Its menu offers a read-only progress line, Pause
+all, Resume all, Open dlm, and Quit:
+
+- **Pause all / Resume all** drive the same scheduler as the TUI and CLI.
+- **Open dlm** launches the TUI in a terminal: `$TERMINAL` when set, otherwise
+  `xdg-terminal-exec`, `x-terminal-emulator`, or `xterm`, whichever is on
+  `PATH`. The item is hidden when no terminal can be found.
+- **Quit** stops the daemon; queued and partial downloads stay resumable.
+
+The tray is best effort and controlled by `tray = true` (the default). When no
+D-Bus session or StatusNotifier host is available, or on non-Linux platforms,
+the daemon runs unchanged with no icon. The tray never blocks or fails daemon
+startup.
+
 ## Tech Stack
 
 Single static Rust binary.
@@ -88,6 +111,7 @@ Single static Rust binary.
 | Torrents       | librqbit (magnet/DHT, embedded)                      |
 | Persistence    | rusqlite (bundled SQLite)                            |
 | TUI            | ratatui + crossterm                                  |
+| Tray (Linux)   | ksni (StatusNotifierItem over D-Bus)                  |
 | CLI parsing    | clap (derive)                                       |
 | Config         | serde + toml                                        |
 | Errors         | thiserror in libraries, anyhow at the binary edge    |
@@ -146,6 +170,7 @@ src/cli.rs                    → clap command definitions
 src/config.rs                 → TOML config loading and defaults
 src/ipc.rs                    → Unix socket protocol: client + server
 src/daemon.rs                 → background engine host
+src/tray.rs                   → StatusNotifierItem tray icon for the daemon (Linux)
 src/tui/mod.rs                → ratatui app state and event loop
 src/tui/ui.rs                 → rendering only
 src/tui/keymap.rs             → rebindable key map
@@ -202,7 +227,7 @@ http_segments(
 
 Config keys (defaults): `download_dir = "~/Downloads"`,
 `max_concurrent = 3`, `connections_per_download = 8`,
-`listen_port = <random>` (torrent), `seed = false`,
+`listen_port = <random>` (torrent), `seed = false`, `tray = true`,
 `editor = <$EDITOR or nano>`, plus `[theme]` colors and `[keys]` rebinds.
 
 ## Code Style
@@ -279,6 +304,9 @@ Conventions: modules by domain, `snake_case`, async tokio; TUI rendering is pure
 7. Ships as one binary with no external runtime services.
 8. Every TUI action is reachable from the keyboard; the app never requires a
    mouse, and the help overlay lists the complete keymap.
+9. On a Linux desktop the daemon shows a tray icon with aggregate progress
+   whose menu can pause/resume the queue and stop the daemon; without a
+   desktop session the daemon runs exactly as before.
 
 ## Decisions
 
@@ -287,3 +315,6 @@ Conventions: modules by domain, `snake_case`, async tokio; TUI rendering is pure
 2. **Torrent seeding:** off after completion (`seed = false`).
 3. **Name:** binary is `dlm`.
 4. **Speed limits:** out of v1.
+5. **Tray ownership:** the tray lives in the daemon (not the TUI), because the
+   daemon is the long-running process that owns the queue; the TUI is just a
+   client that may come and go.

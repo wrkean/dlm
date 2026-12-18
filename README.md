@@ -5,8 +5,10 @@ persistent queue you can reorder by hand, and a keyboard-driven TUI with
 scriptable subcommands on top.
 
 `dlm` runs a small background daemon that owns the queue and the transfers;
-the TUI and CLI are thin clients over a Unix socket. Torrent support is
-planned (see `SPEC.md`) but not implemented yet.
+the TUI and CLI are thin clients over a Unix socket. On Linux desktops the
+daemon also shows a tray icon with queue progress and pause/resume/quit
+actions, so downloads stay reachable after the TUI is closed. Torrent support
+is planned (see `SPEC.md`) but not implemented yet.
 
 ## Install
 
@@ -96,6 +98,7 @@ max_concurrent = 3             # simultaneous downloads
 connections_per_download = 8   # parallel HTTP connections per download
 listen_port = 0                # torrent listen port (0 = random)
 seed = false                   # keep seeding completed torrents
+tray = true                    # tray icon while the daemon runs (Linux)
 editor = "code -w"             # hook editor (default: $EDITOR, then nano)
 
 [theme]

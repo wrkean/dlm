@@ -7,4 +7,6 @@ pub mod config;
 pub mod core;
 pub mod daemon;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod tray;
 pub mod tui;
