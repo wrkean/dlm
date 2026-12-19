@@ -154,6 +154,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The first queued download in queue order, if any.
+    ///
+    /// Cheaper than `list()` on a long history when the scheduler only needs
+    /// the next item to start.
+    pub fn next_queued(&self) -> Result<Option<Download>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SELECT_DOWNLOADS} WHERE status = 'queued' ORDER BY queue_pos LIMIT 1"),
+                [],
+                download_from_row,
+            )
+            .optional()?)
+    }
+
     /// Update status and error text.
     pub fn set_status(
         &self,
@@ -626,6 +641,34 @@ mod tests {
 
         assert_eq!(store.get(id).expect("get").done_bytes, 40);
         assert_eq!(store.list_segments(id).expect("segments")[0].done_bytes, 40);
+    }
+
+    #[test]
+    fn next_queued_picks_the_first_queued_in_order() {
+        let store = Store::open_in_memory().expect("store");
+        let first = store.add(&new_download("first")).expect("add").id;
+        let second = store.add(&new_download("second")).expect("add").id;
+        let third = store.add(&new_download("third")).expect("add").id;
+        assert_eq!(
+            store.next_queued().expect("next").map(|d| d.id),
+            Some(first)
+        );
+
+        store
+            .set_status(second, Status::Downloading, None)
+            .expect("status");
+        store
+            .set_status(first, Status::Paused, None)
+            .expect("status");
+        assert_eq!(
+            store.next_queued().expect("next").map(|d| d.id),
+            Some(third)
+        );
+
+        store
+            .set_status(third, Status::Completed, None)
+            .expect("status");
+        assert!(store.next_queued().expect("next").is_none());
     }
 
     #[test]

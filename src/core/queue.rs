@@ -85,10 +85,7 @@ impl Scheduler {
 
     fn next_queued(&self) -> Option<Download> {
         let store = self.store.lock().ok()?;
-        let downloads = store.list().ok()?;
-        downloads
-            .into_iter()
-            .find(|download| download.status == Status::Queued)
+        store.next_queued().ok().flatten()
     }
 
     fn start(&self, download: Download) {
