@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
@@ -26,11 +27,50 @@ struct AppState {
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/file", get(file))
+        .route("/big", get(big))
         .route("/no-range", get(no_range))
         .route("/flaky", get(flaky))
         .route("/redirect", get(redirect))
         .route("/missing", get(missing))
         .with_state(state)
+}
+
+const BIG_LEN: usize = 1024 * 1024;
+
+fn pattern_byte(offset: usize) -> u8 {
+    (offset % 250) as u8 + 1
+}
+
+/// Deterministic non-zero bytes so unwritten regions of a `.part` file stand out.
+fn pattern_bytes(start: usize, end: usize) -> Bytes {
+    (start..=end).map(pattern_byte).collect::<Vec<u8>>().into()
+}
+
+async fn big(headers: HeaderMap) -> impl IntoResponse {
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    match parse_range(range, BIG_LEN) {
+        Some((start, end)) => (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{BIG_LEN}"),
+                ),
+            ],
+            pattern_bytes(start, end),
+        ),
+        None => (
+            StatusCode::OK,
+            [
+                (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (header::ETAG, "\"v1\"".to_owned()),
+            ],
+            pattern_bytes(0, BIG_LEN - 1),
+        ),
+    }
 }
 
 async fn file(headers: HeaderMap) -> impl IntoResponse {
@@ -228,6 +268,50 @@ async fn downloads_a_file_in_parallel_segments() {
     assert!(
         totals.windows(2).all(|pair| pair[0] < pair[1]),
         "progress must strictly advance: {totals:?}"
+    );
+}
+
+#[tokio::test]
+async fn progress_is_reported_only_after_bytes_reach_disk() {
+    let base = base_url().await;
+    let client = reqwest::Client::new();
+    let probe = http::probe(&client, &format!("{base}/big"))
+        .await
+        .expect("probe");
+    assert_eq!(probe.total_bytes, Some(BIG_LEN as u64));
+    let segments = probe.plan(2);
+    assert_eq!(segments.len(), 2);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let part = dir.path().join("big.part");
+    let final_path = dir.path().join("big.bin");
+
+    let starts: Vec<usize> = segments.iter().map(|s| s.start as usize).collect();
+    let part_in_callback = part.clone();
+    let on_progress: ProgressFn = Arc::new(move |update: Progress| {
+        let start = starts[update.segment as usize];
+        let on_disk = std::fs::read(&part_in_callback).expect("read part in callback");
+        for offset in 0..update.segment_done as usize {
+            assert_eq!(
+                on_disk[start + offset],
+                pattern_byte(start + offset),
+                "byte {offset} of segment {} reported before it reached disk",
+                update.segment
+            );
+        }
+    });
+
+    download(&client, &probe, &segments, &part, &final_path, on_progress)
+        .await
+        .expect("download");
+
+    let written = std::fs::read(&final_path).expect("read");
+    assert_eq!(written.len(), BIG_LEN);
+    assert!(
+        written
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| *byte == pattern_byte(i))
     );
 }
 

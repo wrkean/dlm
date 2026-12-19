@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::StatusCode;
 use reqwest::header::{self, HeaderMap};
-use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
 
 use crate::core::types::Segment;
@@ -416,6 +416,13 @@ pub async fn stream<W: AsyncWrite + Unpin>(
     Ok(written)
 }
 
+/// Coalesce network chunks into one file write of up to this many bytes.
+///
+/// Each write to a [`tokio::fs::File`] is a blocking-pool round trip, so
+/// buffering cuts those trips by the chunk-to-buffer ratio. Progress is only
+/// reported after a flush, so a persisted offset never runs ahead of disk.
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
 async fn download_segment(
     client: &reqwest::Client,
     url: &str,
@@ -448,25 +455,44 @@ async fn download_segment(
         });
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(part_path)
-        .await?;
+    let mut file = BufWriter::with_capacity(
+        WRITE_BUFFER_BYTES,
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(part_path)
+            .await?,
+    );
     file.seek(std::io::SeekFrom::Start(begin)).await?;
 
     let mut written = already;
+    let mut pending = 0u64;
     let mut response = response;
     while let Some(chunk) = response.chunk().await? {
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
-        let total_done = done.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+        pending += chunk.len() as u64;
+        // Flush before reporting progress: a persisted offset must never point
+        // past bytes that are still sitting in the buffer.
+        if pending >= WRITE_BUFFER_BYTES as u64 {
+            file.flush().await?;
+            let total_done = done.fetch_add(pending, Ordering::Relaxed) + pending;
+            pending = 0;
+            on_progress(Progress {
+                segment: segment.idx,
+                segment_done: written,
+                total_done,
+            });
+        }
+    }
+    file.flush().await?;
+    if pending > 0 {
+        let total_done = done.fetch_add(pending, Ordering::Relaxed) + pending;
         on_progress(Progress {
             segment: segment.idx,
             segment_done: written,
             total_done,
         });
     }
-    file.flush().await?;
 
     let expected = segment.byte_len();
     if written != expected {
